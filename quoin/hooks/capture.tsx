@@ -79,6 +79,19 @@ const inbox = atom({ plugin: 'quoin', key: 'inbox' } as const, [] as InboxEntry[
 const inboxPick = atom({ plugin: 'quoin', key: 'inboxPick' } as const, null as number | null)
 const inboxNote = atom({ plugin: 'quoin', key: 'inboxNote' } as const, null as string | null)
 
+type Harvested = { added?: number[]; daily?: number; decisions?: number } | null
+
+// Lessons go to today's daily insights file, decisions to the task journal;
+// instruction edits wait in the inbox.
+function harvestNote(daily: number, inbox: number, from: string, decisions = 0): string | null {
+  const parts: string[] = []
+  if (daily) parts.push(`${daily} lesson(s) to today's daily insights`)
+  if (decisions) parts.push(`${decisions} decision(s) to the task journal`)
+  if (inbox) parts.push(`${inbox} new inbox candidate(s)`)
+  if (!parts.length) return null
+  return `quoin: ${parts.join(', ')}${from}${inbox ? '; /quoin-inbox to review' : ''}`
+}
+
 async function harvest($: EngineInterface, args: string[], stdin = ''): Promise<unknown> {
   const cwd = await $.session.cwd()
   const result = await $.process.run([python, `${$.plugin.root}/core/scripts/harvest.py`, ...args, '--cwd', cwd], {
@@ -125,8 +138,9 @@ async function forkHarvest($: EngineInterface, source: 'compaction' | 'pr'): Pro
   $.ui.log(`quoin: harvest at ${source}: ${forked.isAnswered ? 'forked' : `fork ${forked.reason}, transcript`}`, { to: 'debug' })
   if (reply === null) return
   const session = await $.session.id()
-  const added = (await harvest($, ['add', '--session', session, '--source', source], reply)) as { added?: number[] } | null
-  if (added?.added?.length) $.ui.log(`quoin: ${added.added.length} new inbox candidate(s); /quoin-inbox to review`)
+  const out = (await harvest($, ['add', '--session', session, '--source', source], reply)) as Harvested
+  const note = harvestNote(out?.daily ?? 0, out?.added?.length ?? 0, '', out?.decisions ?? 0)
+  if (note) $.ui.log(note)
 }
 
 async function deferredHarvest($: EngineInterface): Promise<void> {
@@ -138,17 +152,20 @@ async function deferredHarvest($: EngineInterface): Promise<void> {
     | null
   if (!due?.length) return
   const ask = await question($)
-  let total = 0
+  let daily = 0
+  let inbox = 0
+  let decisions = 0
   for (const item of due) {
     const reply = await askOfTranscript($, ask, item.path)
     $.ui.log(`quoin: deferred harvest of ${item.session}: ${reply === null ? 'no answer' : 'answered'}`, { to: 'debug' })
     if (reply === null) continue
-    const added = (await harvest($, ['add', '--session', item.session, '--source', 'deferred'], reply)) as {
-      added?: number[]
-    } | null
-    total += added?.added?.length ?? 0
+    const out = (await harvest($, ['add', '--session', item.session, '--source', 'deferred'], reply)) as Harvested
+    daily += out?.daily ?? 0
+    inbox += out?.added?.length ?? 0
+    decisions += out?.decisions ?? 0
   }
-  if (total) $.ui.log(`quoin: ${total} new inbox candidate(s) from earlier sessions; /quoin-inbox to review`)
+  const note = harvestNote(daily, inbox, ' from earlier sessions', decisions)
+  if (note) $.ui.log(note)
 }
 
 async function loadInbox($: EngineInterface, keep: number | null): Promise<void> {

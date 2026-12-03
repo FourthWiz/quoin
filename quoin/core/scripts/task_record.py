@@ -5,7 +5,9 @@ A session that only reads leaves nothing. The first edit opens a record:
 
 - on a task branch, a task at ``.workflow_artifacts/<branch-slug>/`` with
   ``brief.md`` (the request verbatim, sessions, branch, repositories) and
-  ``journal.md`` (one line per completed turn), keyed by the branch name;
+  ``journal.md`` (one line per completed turn, plus decision lines naming the
+  approach chosen, the alternative rejected and the reason), keyed by the
+  branch name;
 - anywhere else, a provisional record keyed by the session: a journal only,
   never listed as a task, deleted after seven days, and promoted to a task
   when a later turn finds a task branch checked out.
@@ -38,11 +40,14 @@ EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 TRUNK_BRANCHES = frozenset({"main", "master", "develop", "development", "trunk", "dev"})
 JOURNAL_FILES_SHOWN = 8
 ANSWER_CHARS = 160
+DECISION_CHARS = 200
+DECISION_REASON_CHARS = 400
 STALE_DAYS = 7
 LIFECYCLE_INTERVAL = 30 * 60
 ACTIVE_STATUSES = ("open", "review")
 _PR_URL = re.compile(r"https://github\.com/[^/\s]+/([^/\s]+)/pull/\d+")
 _COMMIT_LINE = re.compile(r"^\[[^\]]+ [0-9a-f]{7,}\]", re.M)
+_DECISION_LINE = re.compile(r"^- \S+ \S+ \[[^\]]*\] decision: ")
 _CD_PREFIX = re.compile(r"""^\s*cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*&&""")
 
 
@@ -364,6 +369,49 @@ def journal(cwd: str, session: str, answer: str, files: list[str] | None = None)
     return state
 
 
+def _clip(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def decision_line(session: str, chosen: str, rejected: str, reason: str, *, at: str | None = None) -> str:
+    """The journal line for a decision: what was chosen, over what, and why."""
+    what = _clip(chosen, DECISION_CHARS)
+    if rejected.strip():
+        what += f" over {_clip(rejected, DECISION_CHARS)}"
+    return f"- {at or _now()} [{session[:8]}] decision: {what} — {_clip(reason, DECISION_REASON_CHARS)}\n"
+
+
+def decisions_of(cwd: str, session: str) -> list[str]:
+    """The decision lines already in the journal the session writes to."""
+    art = artifacts_dir(cwd)
+    state = load_state(art, session)
+    if not state or state["kind"] == "skip":
+        return []
+    try:
+        text = _journal_path(art, state).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if _DECISION_LINE.match(line)]
+
+
+def decision(cwd: str, session: str, chosen: str, rejected: str, reason: str) -> dict | None:
+    """Append a decision to the session's journal, when the session has a record."""
+    if not chosen.strip() or not reason.strip():
+        return None
+    art = artifacts_dir(cwd)
+    state = load_state(art, session)
+    if not state or state["kind"] == "skip":
+        return None
+    _maybe_promote(art, state)
+    path = _journal_path(art, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(decision_line(session, chosen, rejected, reason))
+    save_state(art, state)
+    return state
+
+
 def rename(cwd: str, session: str, name: str, *, by_user: bool = False) -> dict | None:
     art = artifacts_dir(cwd)
     state = load_state(art, session)
@@ -623,6 +671,55 @@ def _spawn(argv: list[str]) -> None:
     )
 
 
+def _daily_pass_stamp(art: Path) -> Path:
+    return capture_dir(art) / "daily-pass.json"
+
+
+def claim_daily_pass(art: Path, today: str | None = None) -> bool:
+    """Record today's daily pass; False when it already ran today or is off.
+
+    Only projects that keep daily insights files take part, and
+    QUOIN_DAILY_PASS_DISABLE=1 turns the pass off.
+    """
+    if os.environ.get("QUOIN_DAILY_PASS_DISABLE") == "1":
+        return False
+    if not (art / "memory" / "daily").is_dir():
+        return False
+    today = today or _dt.date.today().isoformat()
+    stamp = _daily_pass_stamp(art)
+    try:
+        if json.loads(stamp.read_text(encoding="utf-8")).get("date") == today:
+            return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    _ensure_capture_dir(art)
+    tmp = stamp.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"date": today}) + "\n", encoding="utf-8")
+    os.replace(tmp, stamp)
+    return True
+
+
+def _start_daily_pass(art: Path, cwd: str, session: str, transcript: str | None) -> None:
+    """In the background: promote and archive finished days' insights, and
+    delete harvested transcripts past the retention age."""
+    script = Path(__file__).resolve().parents[2] / "scripts" / "sleep_score.py"
+    if not script.is_file() or not claim_daily_pass(art):
+        return
+    memory = art / "memory"
+    _spawn([
+        sys.executable, str(script), "--auto",
+        "--scan-dir", str(memory / "daily"),
+        "--lessons-file", str(memory / "lessons-learned.md"),
+        "--lock-file", str(capture_dir(art) / "daily-pass.lock"),
+    ])
+    harvest = Path(__file__).resolve().parent / "harvest.py"
+    if transcript and Path(transcript).is_absolute() and harvest.is_file():
+        _spawn([
+            sys.executable, str(harvest), "prune", "--cwd", cwd,
+            "--transcript-dir", str(Path(transcript).parent), "--current", session,
+        ])
+
+
 def mark_mod(session: str) -> None:
     marker = _mod_marker(session)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -747,10 +844,11 @@ def hook(event: str, data: dict) -> str:
         if source not in ("startup", "resume"):
             return ""
         _spawn([sys.executable, str(Path(__file__).resolve()), "lifecycle", "--cwd", cwd])
-        if (artifacts_dir(cwd) / "memory" / "discovery-dirty").is_file():
-            script = Path(__file__).resolve().parent / "gen_rules.py"
-            _spawn([sys.executable, str(script), "--if-dirty", "--project-root", str(artifacts_dir(cwd).parent)])
         art = artifacts_dir(cwd)
+        if (art / "memory" / "discovery-dirty").is_file():
+            script = Path(__file__).resolve().parent / "gen_rules.py"
+            _spawn([sys.executable, str(script), "--if-dirty", "--project-root", str(art.parent)])
+        _start_daily_pass(art, cwd, session, data.get("transcript_path"))
         state = load_state(art, session)
         task = None
         if state and state.get("kind") == "task":
@@ -787,6 +885,10 @@ def main(argv: list[str] | None = None) -> int:
     p_open = with_session(sub.add_parser("open", help="open the record on an edit; JSON body on stdin"))
     p_open.add_argument("--file")
     p_journal = with_session(sub.add_parser("journal", help="append a turn; JSON {answer, files} on stdin"))
+    p_decision = with_session(sub.add_parser("decision", help="record a decision in the task journal"))
+    p_decision.add_argument("--chosen", required=True, help="the approach taken")
+    p_decision.add_argument("--rejected", default="", help="the alternative passed over")
+    p_decision.add_argument("--reason", required=True, help="why the chosen approach won")
     p_rename = with_session(sub.add_parser("rename", help="name the task"))
     p_rename.add_argument("--name", required=True)
     p_task = with_session(sub.add_parser("task", help="turn the session into a task"))
@@ -857,6 +959,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "journal":
         state = journal(args.cwd, args.session, body.get("answer", ""), body.get("files") or [])
+    elif args.cmd == "decision":
+        state = decision(args.cwd, args.session, args.chosen, args.rejected, args.reason)
     elif args.cmd == "rename":
         state = rename(args.cwd, args.session, args.name)
     elif args.cmd == "task":

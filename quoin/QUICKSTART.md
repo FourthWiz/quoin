@@ -109,6 +109,10 @@ Every session keeps its own record without a skill being invoked:
   when a branch is created.
 - `/quoin-task <name>` records the session as a task now; `/quoin-skip` turns the
   record off for the session.
+- The journal also holds decisions: `- <time> [session] decision: <chosen> over
+  <rejected> — <reason>`. The harvest writes the ones it finds in a session;
+  `task_record.py decision --session <id> --chosen ... --rejected ... --reason ...`
+  records one directly.
 - `python3 ~/.local/share/quoin/plugin/core/scripts/task_record.py status` lists
   open tasks.
 
@@ -133,12 +137,21 @@ claimed.
 Sessions are asked one question, whether they showed a reusable lesson or a
 standing rule for `CLAUDE.md` or `.claude/rules/`: over the conversation when
 it compacts or opens a PR, and, for sessions that ended without it (closed,
-killed or read-only, five prompts or more), over their transcript at the next
-session start on a small model. Answers land in
-`.workflow_artifacts/memory/inbox.md`, skipping anything already there or in
-`lessons-learned.md`. Nothing takes effect until you accept it: `/quoin-inbox`
-opens a pane where `a` accepts (appending to `lessons-learned.md` or the named
-instruction file) and `x` rejects.
+killed or read-only, with five prompts or a few tool calls), over their
+transcript at the next session start on a small model. Lessons land in today's
+`.workflow_artifacts/memory/daily/insights-<date>.md`, skipping any already in
+`lessons-learned.md` or that day's file, where the daily aggregation pass
+scores them. Instruction edits land in `.workflow_artifacts/memory/inbox.md`
+and take effect only when you accept them: `/quoin-inbox` opens a pane where
+`a` accepts (appending to the named instruction file) and `x` rejects.
+
+Once a day, at the first session start, the plugin deletes this project's
+transcripts (`~/.claude/projects/<project>/*.jsonl`) older than 30 days
+(`QUOIN_TRANSCRIPT_RETENTION_DAYS`; `0` turns it off), but only those already
+harvested or skipped; the current session and any transcript still waiting for
+its harvest stay. Claude Code's own `cleanupPeriodDays` is left as it is, and
+it can still delete a transcript that was never harvested once it reaches that
+age.
 
 A task follows its PRs. `gh pr create` records the PR and moves the task to
 review once every repository it touched has one; at session start the plugin

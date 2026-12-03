@@ -412,3 +412,129 @@ def test_scan_days_window_is_monotonic(tmp_path):
     assert fresh["bucket"] == "promote" and fresh["duplicate"] is False, fresh
     dup = by_head["## 09:00 — junit report path"]
     assert dup["bucket"] == "middle" and dup["duplicate"] is True, dup
+
+
+# ---------------------------------------------------------------------------
+# --auto: unattended daily pass
+# ---------------------------------------------------------------------------
+
+def _auto_corpus(tmp_path, today):
+    """Daily files for the two days before ``today`` plus today's own file."""
+    from datetime import timedelta
+
+    memory = tmp_path / "memory"
+    daily = memory / "daily"
+    daily.mkdir(parents=True)
+    d1 = (today - timedelta(days=1)).isoformat()
+    d2 = (today - timedelta(days=2)).isoformat()
+    (daily / f"insights-{d1}.md").write_text(
+        f"# Daily Insights — {d1}\n\n---\n\n"
+        "## 10:00 — ivg-349\n"
+        "**Type:** gotcha\n"
+        "**What happened:** pytest collected the vendored copy twice\n"
+        "**Insight:** Pin rootdir in pytest.ini so vendored tests are never collected.\n"
+        "**Applies to:** /implement\n"
+        "**Promote?:** yes\n\n"
+        "## 11:00 — ivg-349\n"
+        "**Type:** workflow-friction\n"
+        "**Insight:** The gate asks twice for the same approval.\n"
+        "**Applies to:** workflow\n"
+        "**Promote?:** yes\n",
+        encoding="utf-8",
+    )
+    (daily / f"insights-{d2}.md").write_text(
+        f"# Daily Insights — {d2}\n\n---\n\n"
+        "## 09:00 — ad-hoc\n"
+        "**Type:** surprise\n"
+        "**Insight:** The staging banner colour changed overnight.\n"
+        "**Applies to:** general\n"
+        "**Promote?:** no\n\n"
+        "## 09:30 — ad-hoc\n"
+        "**Type:** pattern\n"
+        "**Insight:** Keep release notes short.\n"
+        "**Applies to:** general\n"
+        "**Promote?:** maybe\n\n"
+        "## 10:00 — ivg-349\n"
+        "**Type:** gotcha\n"
+        "**Insight:** Vendored tests ran under pytest until rootdir was set.\n"
+        "**Applies to:** /implement\n"
+        "**Promote?:** maybe\n",
+        encoding="utf-8",
+    )
+    (daily / f"insights-{today.isoformat()}.md").write_text(
+        "## 08:00 — ivg-349\n"
+        "**Type:** gotcha\n"
+        "**Insight:** Fresh today: environment variables leak between subprocess calls.\n"
+        "**Applies to:** general\n"
+        "**Promote?:** yes\n",
+        encoding="utf-8",
+    )
+    return memory, d1
+
+
+def test_auto_promotes_finished_days_without_asking(tmp_path):
+    from datetime import datetime
+
+    from sleep_score import run_auto
+
+    now = datetime(2026, 12, 3, 9, 0)
+    memory, d1 = _auto_corpus(tmp_path, now.date())
+    lessons = memory / "lessons-learned.md"
+    lessons.write_text("# Lessons learned\n", encoding="utf-8")
+
+    summary = run_auto(str(memory / "daily"), str(lessons), DEFAULT_CONFIG, now=now)
+
+    text = lessons.read_text(encoding="utf-8")
+    assert (
+        f"## {d1} — ivg-349\n"
+        "**What happened:** pytest collected the vendored copy twice\n"
+        "**Lesson:** Pin rootdir in pytest.ini so vendored tests are never collected.\n"
+        "**Applies to:** /implement"
+    ) in text
+    assert "Fresh today" not in text  # today's file is still being written
+    assert "gate asks twice" not in text  # rules suggestions are not lessons
+    assert summary["promoted"] == 1
+
+    archive = (memory / "forgotten" / "2026-12-03.md").read_text(encoding="utf-8")
+    assert "staging banner colour" in archive and "> Score: forget=" in archive
+    assert summary["forgotten"] == 1
+
+    again = run_auto(str(memory / "daily"), str(lessons), DEFAULT_CONFIG, now=now)
+    assert again["promoted"] == 0 and again["forgotten"] == 0
+    assert lessons.read_text(encoding="utf-8") == text
+    assert (memory / "forgotten" / "2026-12-03.md").read_text(encoding="utf-8") == archive
+
+
+def test_auto_cli_prints_summary_and_creates_lessons_file(tmp_path):
+    import json
+    import subprocess
+    from datetime import date
+
+    memory, _ = _auto_corpus(tmp_path, date.today())
+    script = _SCRIPTS_DIR / "sleep_score.py"
+    out = subprocess.run(
+        [sys.executable, str(script), "--auto", "--no-index", "--scan-dir", str(memory / "daily"),
+         "--lock-file", str(tmp_path / ".capture" / "daily-pass.lock"),
+         "--signals-yaml", str(_SIGNALS_YAML)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    summary = json.loads(out.strip().splitlines()[-1])
+    assert summary["promoted"] == 1
+    assert "Pin rootdir" in (memory / "lessons-learned.md").read_text(encoding="utf-8")
+
+
+def test_field_labels_alone_do_not_make_entries_recur(tmp_path):
+    from datetime import date, timedelta
+
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    topics = ["release notes stay short", "banner colour changed overnight", "printer queue jammed again"]
+    for i, topic in enumerate(topics):
+        day = (date.today() - timedelta(days=i + 1)).isoformat()
+        (daily / f"insights-{day}.md").write_text(
+            f"## 10:00 — ad-hoc\n**Type:** pattern\n**Insight:** The {topic}.\n"
+            "**Applies to:** general\n**Promote?:** maybe\n",
+            encoding="utf-8",
+        )
+    scored = score_entries(collect_entries(str(daily)), DEFAULT_CONFIG)
+    assert [e.bucket for e in scored] != [] and all(e.bucket != "promote" for e in scored)

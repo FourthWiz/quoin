@@ -5,8 +5,11 @@ sleep_score.py — importance scoring module for /sleep memory consolidation.
 Scans daily insights files, scores each entry using promote/forget signals
 from CLAUDE.md, and outputs NDJSON decisions for /sleep to act on.
 
-No writes performed by this module — all writes are performed by the /sleep
-SKILL.md body on user confirmation.
+Scoring makes no writes; interactive /sleep writes on user confirmation.
+The --auto pass (run once a day from the session-start hook) is the one
+writer here: it appends promote-bucket entries from finished days to
+lessons-learned.md and archives high-scoring forget entries to forgotten/,
+both without asking.
 
 Public API (importable):
   load_config(claude_md_path: str = None, *, signals_yaml_path: str = None) -> dict
@@ -20,6 +23,8 @@ Public API (importable):
 CLI:
   python3 sleep_score.py [--dry-run] [--scan-dir PATH] [--scan-days N]
                          [--lessons-file PATH] [--output json|text] [--help]
+  python3 sleep_score.py --auto [--scan-dir PATH] [--lessons-file PATH]
+                         [--lock-file PATH] [--no-index]
   Exit: 0 always (corpus-size warning emitted to stderr, not exit 1).
 """
 
@@ -535,9 +540,11 @@ def score_entries(entries: List[RawEntry], config: dict) -> List[ScoredEntry]:
     # _task_name_from_path is now module-level (IVG-119 T-12) so the lessons guard's
     # --slug-from-path yields the SAME slug that /sleep writes as an append heading.
 
-    # Per-entry keyword sets for cross-file frequency check
+    # Per-entry keyword sets for cross-file frequency check. Only the entry's
+    # content counts: the field labels every capture-format entry shares would
+    # otherwise make any three daily files look like a recurring lesson.
     def _keywords(text: str) -> set:
-        return set(w.lower() for w in re.findall(r"\b[a-zA-Z_-]{4,}\b", text))
+        return set(w.lower() for w in re.findall(r"\b[a-zA-Z_-]{4,}\b", _content_text(text)))
 
     # Build a map: keyword -> set of source_paths containing it
     keyword_to_paths: dict = {}
@@ -659,6 +666,19 @@ def score_entries(entries: List[RawEntry], config: dict) -> List[ScoredEntry]:
     return scored
 
 
+_TIMED_HEADING = re.compile(r"^#{2,3}\s+\d{1,2}:\d{2}\b.*$", re.M)
+_META_FIELD_LINE = re.compile(r"(?im)^\s*\*{0,2}(?:type|applies to|promote\?):.*$")
+_FIELD_LABEL = re.compile(r"\*{0,2}\b(?:insight|what happened|lesson):\*{0,2}", re.I)
+
+
+def _content_text(text: str) -> str:
+    """Entry text without the capture-format scaffolding: the time-and-task
+    heading, the Type / Applies to / Promote? lines and the field labels."""
+    text = _TIMED_HEADING.sub(" ", text)
+    text = _META_FIELD_LINE.sub(" ", text)
+    return _FIELD_LABEL.sub(" ", text)
+
+
 def _bucket(p_score: int, f_score: int, promote_min: int, promote_max_forget: int,
             forget_min: int, forget_max_promote: int) -> str:
     """Assign bucket based on threshold comparisons."""
@@ -704,27 +724,188 @@ def dedup_against_lessons(entries: List[ScoredEntry], lessons_text: str,
     Returns:
         list of the same length as ``entries``.
     """
-    def _kws(text: str) -> set:
-        return set(w.lower() for w in re.findall(r"\b[a-zA-Z_-]{4,}\b", text))
-
-    paragraphs = re.split(r"\n{2,}", lessons_text)
-    lessons_kw_sets = [_kws(p) for p in paragraphs if len(p.strip()) >= 10]
-
-    def _is_dup(entry_kws: set) -> bool:
-        for lkws in lessons_kw_sets:
-            shared = len(entry_kws & lkws)
-            if shared >= DEDUP_MIN_SHARED and shared / len(entry_kws | lkws) >= min_jaccard:
-                return True
-        return False
+    lessons_kw_sets = _lessons_keyword_sets(lessons_text)
 
     result = []
     for entry in entries:
-        if entry.bucket == "promote" and _is_dup(_kws(entry.text)):
+        if entry.bucket == "promote" and _matches_lessons(_dedup_kws(entry.text), lessons_kw_sets, min_jaccard):
             entry.bucket = "middle"
             entry.duplicate = True
         result.append(entry)
 
     return result
+
+
+def _dedup_kws(text: str) -> set:
+    return set(w.lower() for w in re.findall(r"\b[a-zA-Z_-]{4,}\b", text))
+
+
+def _lessons_keyword_sets(lessons_text: str) -> List[set]:
+    paragraphs = re.split(r"\n{2,}", lessons_text)
+    return [_dedup_kws(p) for p in paragraphs if len(p.strip()) >= 10]
+
+
+def _matches_lessons(entry_kws: set, lessons_kw_sets: List[set],
+                     min_jaccard: float = DEDUP_MIN_JACCARD) -> bool:
+    for lkws in lessons_kw_sets:
+        shared = len(entry_kws & lkws)
+        if shared >= DEDUP_MIN_SHARED and shared / len(entry_kws | lkws) >= min_jaccard:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# --auto: unattended daily pass
+# ---------------------------------------------------------------------------
+
+# Workflow-friction entries are suggestions for rules files, reviewed at
+# /end_of_day; they are not engineering lessons.
+AUTO_SKIP_TYPES = frozenset({"workflow-friction"})
+_FILE_DATE = re.compile(r"insights-(\d{4}-\d{2}-\d{2})")
+_ENTRY_HEADING = re.compile(r"^#{2,3}\s+(?:\d{1,2}:\d{2}\s*[—-]\s*)?(.*)$")
+
+
+def _field(text: str, name: str) -> Optional[str]:
+    """Value of a ``**Name:** value`` line in an entry, or None."""
+    match = re.search(r"(?im)^\s*\*{0,2}" + re.escape(name) + r":\*{0,2}\s*(.+?)\s*$", text)
+    return match.group(1).strip() if match else None
+
+
+def _source_date(path: str) -> Optional[str]:
+    match = _FILE_DATE.search(os.path.basename(path))
+    return match.group(1) if match else None
+
+
+def _entry_task(entry: ScoredEntry) -> str:
+    first = entry.text.split("\n", 1)[0]
+    match = _ENTRY_HEADING.match(first)
+    task = match.group(1).strip() if match else ""
+    if task and task.lower() != "ad-hoc":
+        return task
+    return _task_name_from_path(entry.source_path)
+
+
+def _entry_body(text: str) -> str:
+    lines = text.split("\n")
+    if lines and lines[0].startswith("#"):
+        lines = lines[1:]
+    return " ".join(line.strip() for line in lines if line.strip())
+
+
+def lesson_block(entry: ScoredEntry, today: str) -> str:
+    """The lessons-learned.md block for a promoted daily entry."""
+    insight = _field(entry.text, "Insight")
+    lesson = insight or _entry_body(entry.text)
+    happened = _field(entry.text, "What happened") or lesson
+    applies = _field(entry.text, "Applies to") or "general"
+    date = _source_date(entry.source_path) or today
+    return (
+        f"## {date} — {_entry_task(entry)}\n"
+        f"**What happened:** {happened}\n"
+        f"**Lesson:** {lesson}\n"
+        f"**Applies to:** {applies}"
+    )
+
+
+def forget_block(entry: ScoredEntry, now: datetime) -> str:
+    """The forgotten/<date>.md block for an archived entry (same as /sleep)."""
+    return (
+        f"> Source: {entry.source_path}:{entry.source_lines}\n"
+        f"> Forgotten: {now.isoformat(timespec='seconds')}\n"
+        f"> Score: forget={entry.forget_score}, promote={entry.promote_score}\n"
+        f"\n{entry.text}\n\n---"
+    )
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, IOError):
+        return ""
+
+
+def _append(path: Path, text: str) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import append_artifact  # wrapper beside this script
+
+    if append_artifact.append(str(path), text, blank_line=True) != 0:
+        raise OSError(f"could not append to {path}")
+
+
+def run_auto(scan_dir: str, lessons_file: str, config: dict, *,
+             patterns: Optional[dict] = None, scan_days: int = 30,
+             forgotten_dir: Optional[str] = None, now: Optional[datetime] = None) -> dict:
+    """Consolidate finished days without asking.
+
+    Entries from days before today in the promote bucket are appended to
+    lessons_file; forget-bucket entries at or above forget_quiet_floor are
+    archived to forgotten/<today>.md, as /sleep --quiet-forget does. Today's
+    file still collects entries, so it only feeds the scoring of older ones.
+    Entries already in lessons_file or already archived are skipped, so a
+    rerun writes nothing new.
+    """
+    now = now or datetime.now()
+    today = now.date().isoformat()
+    lessons_path = Path(lessons_file)
+    forgotten = Path(forgotten_dir) if forgotten_dir else lessons_path.parent / "forgotten"
+    summary = {"promoted": 0, "forgotten": 0, "already": 0, "left": 0}
+
+    entries = collect_entries(scan_dir, scan_days, patterns=patterns or {})
+    if not entries:
+        return summary
+    scored = score_entries(entries, config)
+    lessons_text = _read(lessons_path)
+    if lessons_text:
+        scored = dedup_against_lessons(scored, lessons_text)
+
+    floor = config.get("thresholds", {}).get(
+        "forget_quiet_floor", DEFAULT_CONFIG["thresholds"]["forget_quiet_floor"])
+    archived_text = "\n".join(_read(p) for p in sorted(forgotten.glob("*.md")))
+    lessons_kw_sets = _lessons_keyword_sets(lessons_text)
+
+    for entry in scored:
+        day = _source_date(entry.source_path)
+        if day is None or day >= today:
+            continue
+        if entry.duplicate:
+            summary["already"] += 1
+            continue
+        kind = (_field(entry.text, "Type") or "").lower()
+        if entry.bucket == "promote" and kind not in AUTO_SKIP_TYPES:
+            block = lesson_block(entry, today)
+            lesson_kws = _dedup_kws(block.split("**Lesson:**", 1)[1])
+            if (block.split("\n", 2)[2] in lessons_text
+                    or _matches_lessons(lesson_kws, lessons_kw_sets)):
+                summary["already"] += 1
+                continue
+            _append(lessons_path, block)
+            lessons_text += "\n\n" + block
+            lessons_kw_sets.append(_dedup_kws(block))
+            summary["promoted"] += 1
+        elif entry.bucket == "forget" and entry.forget_score >= floor:
+            if entry.text in archived_text:
+                continue
+            block = forget_block(entry, now)
+            _append(forgotten / f"{today}.md", block)
+            archived_text += "\n" + block
+            summary["forgotten"] += 1
+        else:
+            summary["left"] += 1
+    return summary
+
+
+def _refresh_index(lessons_file: str) -> None:
+    script = Path(__file__).resolve().parent / "memory_select.py"
+    if not script.is_file():
+        return
+    import subprocess
+
+    try:
+        subprocess.run([sys.executable, str(script), "--build-index", "--file", lessons_file],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=600, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass  # lessons bootstrap falls back to lexical selection
 
 
 # ---------------------------------------------------------------------------
@@ -820,6 +1001,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
     )
 
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help=(
+            "Unattended daily pass: append promote-bucket entries from days before "
+            "today to the lessons file and archive forget entries at or above "
+            "forget_quiet_floor, with no confirmation. Prints a JSON summary."
+        ),
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=None,
+        metavar="PATH",
+        help="--auto only: hold an exclusive lock on PATH so two passes never overlap.",
+    )
+    parser.add_argument(
+        "--no-index",
+        action="store_true",
+        help="--auto only: skip the search-index refresh after promoting.",
+    )
+
     args = parser.parse_args(argv)
 
     # Utility sub-mode: print the inferred slug and exit (no scan, no config).
@@ -830,7 +1032,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     config = load_config(args.claude_md, signals_yaml_path=args.signals_yaml)
 
     # S-3: load maintenance patterns (always-pass; no-op when absent)
+    if args.patterns is None and args.auto:
+        default_patterns = Path(__file__).resolve().parents[1] / "memory" / "memory-maintenance.yaml"
+        args.patterns = str(default_patterns)
     maintenance_patterns = _load_maintenance_patterns(args.patterns)
+
+    if args.auto:
+        return _main_auto(args, config, maintenance_patterns)
 
     entries = collect_entries(args.scan_dir, args.scan_days, patterns=maintenance_patterns)
 
@@ -883,6 +1091,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not scored:
             print("No entries scored.")
 
+    return 0
+
+
+def _main_auto(args, config: dict, patterns: dict) -> int:
+    lessons_file = args.lessons_file or str(Path(args.scan_dir).parent / "lessons-learned.md")
+    lock = None
+    if args.lock_file:
+        import fcntl
+
+        Path(args.lock_file).parent.mkdir(parents=True, exist_ok=True)
+        lock = open(args.lock_file, "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        summary = run_auto(args.scan_dir, lessons_file, config,
+                           patterns=patterns, scan_days=args.scan_days)
+    except OSError as exc:
+        print(f"[sleep_score: auto pass failed: {exc}]", file=sys.stderr)
+        return 0
+    finally:
+        if lock is not None:
+            lock.close()
+    if summary["promoted"] and not args.no_index:
+        _refresh_index(lessons_file)
+    print(json.dumps(summary))
     return 0
 
 
