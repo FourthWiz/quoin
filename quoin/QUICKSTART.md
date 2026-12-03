@@ -24,6 +24,7 @@
 | `/capture_insight` | Logs a pattern or gotcha to the daily scratchpad |
 | `/continue_work` | Resume context from a prior session using recent-sessions index |
 | `/pr` | Full pull-request lifecycle after /end_of_task: version bump, push, create, wait, switch |
+| `/pushthrough` | Keeps a ready PR moving to approval: nudges reviewers, updates the branch, stops on goal |
 | `/sleep` | Memory consolidation; promotes insights to lessons-learned, archives stale entries |
 | `/cleanup` | Trash-move stale sentinels/old checkpoints; standalone also offers task-folder archive (`--no-tasks` to skip); auto-runs after /end_of_day (`--no-cleanup` to skip) |
 | `/repo_cleanup` | Sweep a target repo: drop redundant Python comments (proof-checked) and trim slow or redundant tests; local commits only (`--dry-run` to preview) |
