@@ -328,7 +328,8 @@ def test_plugin_tree_canonical_names_are_namespaced(tmp_path):
     assert ai.canonical_skills(LEGACY_ARM) == _canonical()
     assert not ai.uses_plugin_skills(_canonical())
     repo = ai.canonical_skills(REPO_ROOT)
-    assert "quoin:run" in repo and all(name.startswith("quoin:") for name in repo)
+    assert "q:run" in repo and all(name.startswith("q:") for name in repo)
+    assert ai.plugin_namespace(repo) == "q"
 
 
 def test_plugin_sandbox_passes_and_detects_problems(tmp_path):

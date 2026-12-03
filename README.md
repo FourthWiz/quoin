@@ -13,7 +13,7 @@ under `.workflow_artifacts/`.
 
 Quoin now has two runtime paths:
 
-- **Claude Code:** a Claude Code plugin (`quoin@quoin`) carrying the skills,
+- **Claude Code:** a Claude Code plugin (`q@quoin`) carrying the skills,
   scripts, hooks, memory files and workflow rules, installed by `quoin install`.
 - **Codex:** a repo-local scaffold that generates `AGENTS.md` and points Codex
   at portable workflow contracts. It uses native Codex planning, approvals,
@@ -59,8 +59,8 @@ quoin doctor --runtime claude
 Quoin ships as a Claude Code plugin. `quoin install` stages the plugin from the
 installed package (or from your checkout, for an editable install) under
 `~/.local/share/quoin/plugin`, registers that folder as the `quoin`
-marketplace, and installs or updates `quoin@quoin` through the `claude` CLI.
-Skills are then named `/quoin:<skill>`, and the short workflow rules reach every
+marketplace, and installs or updates `q@quoin` through the `claude` CLI.
+Skills are then named `/q:<skill>`, and the short workflow rules reach every
 session through the plugin's SessionStart hook instead of `~/.claude/CLAUDE.md`.
 Restart Claude Code after an install or update.
 
@@ -179,7 +179,7 @@ Every session keeps its own record without a skill being invoked:
 - An edit on `main` or outside a repository keeps a provisional journal under
   `.workflow_artifacts/.capture/`, deleted after seven days, and turns into a task
   when a branch is created.
-- `/quoin-task <name>` records the session as a task now; `/quoin-skip` turns the
+- `/q-task <name>` records the session as a task now; `/q-skip` turns the
   record off for the session.
 - `python3 ~/.local/share/quoin/plugin/core/scripts/task_record.py status` lists
   open tasks.
@@ -208,14 +208,14 @@ it compacts or opens a PR, and, for sessions that ended without it (closed,
 killed or read-only, five prompts or more), over their transcript at the next
 session start on a small model. Answers land in
 `.workflow_artifacts/memory/inbox.md`, skipping anything already there or in
-`lessons-learned.md`. Nothing takes effect until you accept it: `/quoin-inbox`
+`lessons-learned.md`. Nothing takes effect until you accept it: `/q-inbox`
 opens a pane where `a` accepts (appending to `lessons-learned.md` or the named
 instruction file) and `x` rejects.
 
 A task follows its PRs. `gh pr create` records the PR and moves the task to
 review once every repository it touched has one; at session start the plugin
 checks, in the background, whether those PRs have merged and archives the task
-and releases its claims. `/quoin-done` closes a task that ends without a PR,
+and releases its claims. `/q-done` closes a task that ends without a PR,
 and a task with no PR and no activity for seven days shows as stale. Each
 `git commit` also runs the discovery check that marks the project map out of
 date when the structure changed.
@@ -243,10 +243,10 @@ A change that spans repositories runs as a staged `/run` (route r2). Its stage
 list comes from the interface graph (`impact.py --plan`): the repositories the
 task changes plus the consumers of the interfaces they provide, providers
 first, all on one branch name. Stages that hit an r1 signal get their own
-review; after the last stage, `/quoin:review-cross` reviews the whole change
+review; after the last stage, `/q:review-cross` reviews the whole change
 once, focused on consumers of changed interfaces, and writes findings by
 `repo/path:line` with a fix for each. `/pr` then opens one PR per repository
-and links them to each other. `/quoin:review-cross <branch>` also works by
+and links them to each other. `/q:review-cross <branch>` also works by
 hand on any branch that exists in several repositories.
 
 #### Unattended runs
@@ -260,8 +260,8 @@ stage) and `--dry-run` are available; each session is logged to
 `goal-run.log` in the task folder. A stage left unfinished stops the run
 (exit 1). Rerunning continues at the first unfinished stage.
 
-From inside a session, `/quoin:run-unattended <task>` starts the same run in
-the background and returns at once, and the staged `/quoin:run` offers it when
+From inside a session, `/q:run-unattended <task>` starts the same run in
+the background and returns at once, and the staged `/q:run` offers it when
 you confirm a stage plan (recommended for three or more stages). Sessions it
 starts share the checkout the launching session handed over rather than moving
 to a worktree, and commit on the plan's `Branch:`.

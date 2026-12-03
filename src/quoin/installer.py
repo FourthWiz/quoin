@@ -13,9 +13,14 @@ import subprocess
 import sys
 from typing import NamedTuple, Optional
 
-PLUGIN_NAME = "quoin"
+# The plugin name is the prefix of every skill (`/q:run`); the marketplace
+# keeps the project's name.
+PLUGIN_NAME = "q"
 MARKETPLACE_NAME = "quoin"
 PLUGIN_ID = f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"
+# Ids the plugin was installed under before. Claude Code treats a renamed
+# plugin as a new one, so the install removes these itself.
+LEGACY_PLUGIN_IDS = ("quoin@quoin",)
 
 # What the plugin needs at runtime, relative to the source tree: quoin/ in a
 # checkout, quoin/data/ inside the wheel.
@@ -113,17 +118,24 @@ def _require_ok(result: subprocess.CompletedProcess, what: str) -> None:
         raise InstallError(f"`claude {what}` failed (exit {result.returncode}): {detail}")
 
 
-def installed_plugin(scope: str = "user", cwd: Optional[pathlib.Path] = None) -> Optional[dict]:
-    """The `claude plugin list` entry for quoin at this scope, or None."""
+def plugin_entries(cwd: Optional[pathlib.Path] = None) -> list[dict]:
+    """Every entry `claude plugin list --json` reports, or [] when it cannot be read."""
     result = _run_claude(["plugin", "list", "--json"], cwd=cwd)
     if result.returncode != 0:
-        return None
+        return []
     try:
         entries = json.loads(result.stdout)
     except ValueError:
-        return None
-    for entry in entries if isinstance(entries, list) else []:
-        if isinstance(entry, dict) and entry.get("id") == PLUGIN_ID and entry.get("scope") == scope:
+        return []
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def installed_plugin(
+    scope: str = "user", cwd: Optional[pathlib.Path] = None, plugin_id: str = PLUGIN_ID
+) -> Optional[dict]:
+    """The `claude plugin list` entry for plugin_id (quoin's) at this scope, or None."""
+    for entry in plugin_entries(cwd):
+        if entry.get("id") == plugin_id and entry.get("scope") == scope:
             return entry
     return None
 
@@ -151,6 +163,69 @@ def install_plugin(
         _run_claude(["plugin", action, PLUGIN_ID, "--scope", scope], cwd=cwd), f"plugin {action}"
     )
     return action
+
+
+def legacy_plugin_entries(cwd: Optional[pathlib.Path] = None) -> list[dict]:
+    """`claude plugin list` entries for the plugin's earlier ids, at any scope."""
+    return [e for e in plugin_entries(cwd) if e.get("id") in LEGACY_PLUGIN_IDS]
+
+
+def retire_legacy_plugin(
+    settings_path: pathlib.Path, *, scope: str = "user", cwd: Optional[pathlib.Path] = None
+) -> tuple[list[str], list[str]]:
+    """Uninstall the plugin's earlier ids at this scope and drop them from enabledPlugins.
+
+    Run after the current plugin is installed, so a failure here never leaves
+    the person without one; nothing here raises. An earlier id installed at
+    another scope is reported, not touched. Returns (removed ids, problems); a
+    problem is a message naming the manual step.
+    """
+    removed: list[str] = []
+    problems: list[str] = []
+    kept: set[str] = set()
+    try:
+        legacy = legacy_plugin_entries(cwd)
+    except (OSError, subprocess.SubprocessError) as exc:
+        legacy = []
+        problems.append(f"could not list installed plugins ({exc}); check 'claude plugin list' for {', '.join(LEGACY_PLUGIN_IDS)}")
+    for entry in legacy:
+        old, where = entry.get("id"), entry.get("scope")
+        if where != scope:
+            problems.append(
+                f"{old} is still installed at {where} scope; run 'claude plugin uninstall {old} --scope {where}'"
+            )
+            continue
+        try:
+            result = _run_claude(["plugin", "uninstall", old, "--scope", scope], cwd=cwd)
+            failure = None if result.returncode == 0 else (
+                (result.stderr or result.stdout or "").strip() or f"exit {result.returncode}"
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            failure = str(exc)
+        if failure is None:
+            removed.append(old)
+        else:
+            kept.add(old)
+            problems.append(f"could not uninstall {old} ({failure}); run 'claude plugin uninstall {old} --scope {scope}'")
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return removed, problems
+    enabled = settings.get("enabledPlugins") if isinstance(settings, dict) else None
+    stale = [old for old in LEGACY_PLUGIN_IDS if isinstance(enabled, dict) and old in enabled and old not in kept]
+    if not stale:
+        return removed, problems
+    for old in stale:
+        del enabled[old]
+    try:
+        shutil.copyfile(settings_path, _settings_backup_path(settings_path))
+        settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        _prune_settings_backups(settings_path, _settings_backup_keep())
+    except OSError as exc:
+        problems.append(f"could not update {settings_path} ({exc}); remove {', '.join(stale)} from enabledPlugins by hand")
+        return removed, problems
+    removed.extend(old for old in stale if old not in removed)
+    return removed, problems
 
 
 # ── Retiring the file-by-file deployment ─────────────────────────────────────

@@ -78,7 +78,7 @@ DEFAULT_DUP_THRESHOLD = 0.5
 INBOX_HEADER = (
     "# Inbox\n\n"
     "Candidates harvested from sessions. Nothing here is in effect until accepted; "
-    "accept or reject them with /quoin-inbox.\n"
+    "accept or reject them with /q-inbox.\n"
 )
 TARGETS = {"lesson": ".workflow_artifacts/memory/lessons-learned.md"}
 INSTRUCTION_TARGETS = re.compile(r"^(CLAUDE\.md|\.claude/rules/[A-Za-z0-9._-]+\.md)$")
@@ -372,7 +372,8 @@ def add(cwd: str, session: str, task: str, source: str, reply: str, *,
     if blocks:
         path = inbox_path(art)
         path.parent.mkdir(parents=True, exist_ok=True)
-        body = text if text.strip() else INBOX_HEADER
+        # Inboxes written before the plugin rename name the old command.
+        body = text.replace("with /quoin-inbox.\n", "with /q-inbox.\n", 1) if text.strip() else INBOX_HEADER
         if not body.endswith("\n"):
             body += "\n"
         path.write_text(body + "\n" + "\n".join(blocks), encoding="utf-8")
