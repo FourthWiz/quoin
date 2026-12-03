@@ -133,12 +133,13 @@ claimed.
 Sessions are asked one question, whether they showed a reusable lesson or a
 standing rule for `CLAUDE.md` or `.claude/rules/`: over the conversation when
 it compacts or opens a PR, and, for sessions that ended without it (closed,
-killed or read-only, five prompts or more), over their transcript at the next
-session start on a small model. Answers land in
-`.workflow_artifacts/memory/inbox.md`, skipping anything already there or in
-`lessons-learned.md`. Nothing takes effect until you accept it: `/quoin-inbox`
-opens a pane where `a` accepts (appending to `lessons-learned.md` or the named
-instruction file) and `x` rejects.
+killed or read-only, with five prompts or a few tool calls), over their
+transcript at the next session start on a small model. Lessons land in today's
+`.workflow_artifacts/memory/daily/insights-<date>.md`, skipping any already in
+`lessons-learned.md` or that day's file, where the daily aggregation pass
+scores them. Instruction edits land in `.workflow_artifacts/memory/inbox.md`
+and take effect only when you accept them: `/quoin-inbox` opens a pane where
+`a` accepts (appending to the named instruction file) and `x` rejects.
 
 A task follows its PRs. `gh pr create` records the PR and moves the task to
 review once every repository it touched has one; at session start the plugin

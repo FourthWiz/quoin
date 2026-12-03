@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Harvest reusable lessons and instruction edits from sessions into an inbox.
+"""Harvest reusable lessons and instruction edits from sessions.
 
 One question is asked of a session (``QUESTION``): in a live session by the
 capture mod at compaction and when a PR is opened, and for sessions that ended
 without it (killed, read-only, or run where mods cannot load) over their
-transcripts at the next session start. The answers are candidates, written to
-``.workflow_artifacts/memory/inbox.md`` with their kind, task and source
-session. Nothing reaches ``lessons-learned.md``, ``CLAUDE.md`` or
-``.claude/rules/`` until a candidate is accepted.
+transcripts at the next session start.
+
+Lessons go to today's daily insights file
+(``.workflow_artifacts/memory/daily/insights-<date>.md``) in the entry format
+/capture_insight writes, where the daily aggregation pass scores and promotes
+them. A lesson is dropped when ``lessons-learned.md`` or the same day's file
+already holds it; a lesson that comes back on a later day is written again so
+its recurrence counts. Instruction candidates (``CLAUDE.md``,
+``.claude/rules/``) go to ``.workflow_artifacts/memory/inbox.md`` with their
+task and source session, and take effect only when accepted.
 
 Subcommands (JSON on stdout unless noted):
 
   question            print the harvest question (plain text)
-  add                 parse a model reply (stdin) into candidates and add the
-                      new ones; near-duplicates of inbox or lessons entries are
-                      dropped; marks the session harvested
+  add                 parse a model reply (stdin) into candidates; lessons go to
+                      today's daily file, instructions to the inbox;
+                      near-duplicates are dropped; marks the session harvested
   pending             transcripts of this project not yet harvested
   transcript-text     a transcript reduced to the conversation (plain text)
   mark                record a session as harvested or skipped
@@ -43,10 +49,19 @@ from lessons_guard import _jaccard, _keywords  # noqa: E402
 from path_resolve import resolve_artifact_root  # noqa: E402
 
 MIN_TURNS = 5
+MIN_TOOL_CALLS = 3
 IDLE_SECONDS = 15 * 60
-MAX_PER_START = 3
+MAX_PER_START = 6
 FIRST_RUN_LOOKBACK = 24 * 3600
 TRANSCRIPT_CHARS = 80_000
+TRANSCRIPT_HEAD_SHARE = 0.25
+TOOL_ERROR_CHARS = 1_500
+DAILY_HEADER = (
+    "# Daily Insights — {date}\n\n"
+    "Scratchpad for patterns, gotchas, and decisions captured during task work.\n"
+    "Reviewed and promoted by /end_of_day.\n\n---"
+)
+LESSON_TYPES = ("gotcha", "pattern")
 DEFAULT_DUP_THRESHOLD = 0.5
 INBOX_HEADER = (
     "# Inbox\n\n"
@@ -58,7 +73,7 @@ INSTRUCTION_TARGETS = re.compile(r"^(CLAUDE\.md|\.claude/rules/[A-Za-z0-9._-]+\.
 
 QUESTION = """Look back over this session for anything worth keeping beyond it:
 
-- lesson: a reusable engineering takeaway the session showed (a gotcha that cost time, a non-obvious pattern in this codebase, the reason for a decision that will be forgotten) that would help a later task in this project;
+- lesson: a reusable engineering takeaway the session showed (a gotcha that cost time, a non-obvious pattern in this codebase, the reason for a decision that will be forgotten) that would help a later task in this project; its type is "gotcha" for something that went wrong or cost time, "pattern" otherwise;
 - instruction: a standing rule for agents working in this project, for CLAUDE.md or a file under .claude/rules/.
 
 Leave out task progress, one-off facts, personal preferences and anything obvious from the code. Most sessions have nothing; then say so.
@@ -66,7 +81,7 @@ Leave out task progress, one-off facts, personal preferences and anything obviou
 Give each fact once: a standing rule as an instruction only, anything else as a lesson only.
 
 Reply with JSON only, no prose:
-{"candidates": [{"kind": "lesson", "happened": "<one sentence: what happened>", "text": "<the takeaway>", "applies_to": "<where it matters>"}, {"kind": "instruction", "target": "CLAUDE.md", "text": "<the rule as it should read>"}]}
+{"candidates": [{"kind": "lesson", "type": "gotcha", "happened": "<one sentence: what happened>", "text": "<the takeaway>", "applies_to": "<where it matters>"}, {"kind": "instruction", "target": "CLAUDE.md", "text": "<the rule as it should read>"}]}
 or {"candidates": []}"""
 
 
@@ -83,6 +98,10 @@ def question(cwd: str | None = None) -> str:
     for body in _lessons_bodies(art):
         lesson = re.search(r"\*\*Lesson:\*\*\s*(.+)", body)
         known.append(lesson.group(1) if lesson else " ".join(body.split()))
+    for body in _daily_bodies(art, _dt.datetime.now()):
+        insight = re.search(r"\*\*Insight:\*\*\s*(.+)", body)
+        if insight:
+            known.append(insight.group(1))
     known = [" ".join(k.split())[:KNOWN_CHARS] for k in known if k.strip()][-KNOWN_ITEMS:]
     if not known:
         return QUESTION
@@ -102,6 +121,10 @@ def artifacts(cwd: str | os.PathLike) -> Path:
 
 def inbox_path(art: Path) -> Path:
     return art / "memory" / "inbox.md"
+
+
+def daily_path(art: Path, when: _dt.datetime) -> Path:
+    return art / "memory" / "daily" / f"insights-{when.date().isoformat()}.md"
 
 
 def _ledger_path(art: Path) -> Path:
@@ -179,6 +202,21 @@ def _lessons_bodies(art: Path) -> list[str]:
     return [part for part in re.split(r"^## ", text, flags=re.M) if part.strip()]
 
 
+def _daily_bodies(art: Path, when: _dt.datetime) -> list[str]:
+    """Entries of the daily insights file for ``when``'s date."""
+    try:
+        text = daily_path(art, when).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [part for part in re.split(r"^## ", text, flags=re.M)[1:] if part.strip()]
+
+
+def _entry_words(body: str) -> set:
+    """Keywords of a daily entry's content, without its field labels."""
+    fields = re.findall(r"\*\*(?:Insight|What happened):\*\*\s*(.+)", body)
+    return _keywords(" ".join(fields) if fields else body)
+
+
 def _threshold() -> float:
     try:
         return float(os.environ.get("QUOIN_INBOX_DUP_THRESHOLD", DEFAULT_DUP_THRESHOLD))
@@ -208,6 +246,8 @@ def parse_reply(reply: str) -> list[dict]:
             cand["target"] = TARGETS["lesson"]
             cand["happened"] = " ".join(str(item.get("happened") or "").split())[:400]
             cand["applies_to"] = " ".join(str(item.get("applies_to") or "").split())[:200]
+            kind_of = str(item.get("type") or "").strip().lower()
+            cand["type"] = kind_of if kind_of in LESSON_TYPES else ("gotcha" if cand["happened"] else "pattern")
         else:
             target = str(item.get("target") or "CLAUDE.md").strip()
             cand["target"] = target if INSTRUCTION_TARGETS.match(target) else "CLAUDE.md"
@@ -225,33 +265,60 @@ def _task_of(art: Path, session: str) -> str:
     return state.get("key") or ""
 
 
-def add(cwd: str, session: str, task: str, source: str, reply: str) -> dict:
+def _daily_entry(cand: dict, task: str, when: _dt.datetime) -> str:
+    lines = [f"## {when.strftime('%H:%M')} — {task or 'ad-hoc'}", f"**Type:** {cand['type']}"]
+    if cand.get("happened"):
+        lines.append(f"**What happened:** {cand['happened']}")
+    lines += [f"**Insight:** {cand['text']}", f"**Applies to:** {cand.get('applies_to') or 'general'}",
+              "**Promote?:** maybe"]
+    return "\n".join(lines)
+
+
+def _append_daily(art: Path, entries: list[str], when: _dt.datetime) -> None:
+    import append_artifact
+
+    path = daily_path(art, when)
+    header = DAILY_HEADER.format(date=when.date().isoformat())
+    for entry in entries:
+        if append_artifact.append(str(path), entry, header=header, blank_line=True) != 0:
+            raise OSError(f"could not append to {path}")
+
+
+def add(cwd: str, session: str, task: str, source: str, reply: str, *,
+        now: _dt.datetime | None = None) -> dict:
+    """Write a reply's candidates: lessons to today's daily file, instructions to the inbox."""
     art = artifacts(cwd)
+    when = now or _dt.datetime.now()
     task = task or _task_of(art, session)
     text = _read_inbox(art)
     existing = parse_inbox(text)
-    seen = [_keywords(e["text"] + " " + e["happened"]) for e in existing]
-    seen += [_keywords(body) for body in _lessons_bodies(art)]
+    lessons_seen = [_keywords(body) for body in _lessons_bodies(art)]
+    # Lessons are checked against long-term memory and today's file only, so a
+    # lesson that recurs on another day is written again and its recurrence counts.
+    daily_seen = lessons_seen + [_entry_words(body) for body in _daily_bodies(art, when)]
+    inbox_seen = lessons_seen + [_keywords(e["text"] + " " + e["happened"]) for e in existing]
     threshold = _threshold()
     next_id = max((e["id"] for e in existing), default=0) + 1
     added, dropped = [], 0
-    blocks = []
+    blocks, daily = [], []
     for cand in parse_reply(reply):
+        seen = daily_seen if cand["kind"] == "lesson" else inbox_seen
         words = _keywords(cand["text"] + " " + cand.get("happened", ""))
         if not words or any(_jaccard(words, other) >= threshold for other in seen):
             dropped += 1
             continue
         seen.append(words)
+        if cand["kind"] == "lesson":
+            daily.append(_daily_entry(cand, task, when))
+            continue
         lines = [f"## {next_id} · pending · {cand['kind']}", "", f"- Task: {task or 'none'}",
                  f"- Session: {session}", f"- Source: {source}", f"- Target: {cand['target']}"]
-        if cand.get("happened"):
-            lines.append(f"- Happened: {cand['happened']}")
-        if cand.get("applies_to"):
-            lines.append(f"- Applies to: {cand['applies_to']}")
         lines += ["", cand["text"], ""]
         blocks.append("\n".join(lines))
         added.append(next_id)
         next_id += 1
+    if daily:
+        _append_daily(art, daily, when)
     if blocks:
         path = inbox_path(art)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -259,8 +326,8 @@ def add(cwd: str, session: str, task: str, source: str, reply: str) -> dict:
         if not body.endswith("\n"):
             body += "\n"
         path.write_text(body + "\n" + "\n".join(blocks), encoding="utf-8")
-    mark(cwd, session, f"{source}:{len(added)}")
-    return {"added": added, "dropped": dropped}
+    mark(cwd, session, f"{source}:{len(added) + len(daily)}")
+    return {"added": added, "daily": len(daily), "dropped": dropped}
 
 
 def list_entries(cwd: str, *, include_all: bool = False) -> list[dict]:
@@ -359,20 +426,56 @@ def user_turns(path: Path) -> int:
     return sum(1 for row in _rows(path) if _is_prompt(row))
 
 
+def _blocks(row: dict) -> list:
+    content = (row.get("message") or {}).get("content")
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def tool_calls(path: Path) -> int:
+    """Tool calls the main thread made: the work a session did beyond its prompts."""
+    return sum(
+        1 for row in _rows(path)
+        if row.get("type") == "assistant" and not row.get("isSidechain")
+        for b in _blocks(row) if b.get("type") == "tool_use"
+    )
+
+
+def _worth_harvesting(path: Path) -> bool:
+    return user_turns(path) >= MIN_TURNS or tool_calls(path) >= MIN_TOOL_CALLS
+
+
+def _tool_errors(row: dict) -> list[str]:
+    out = []
+    for b in _blocks(row):
+        if b.get("type") == "tool_result" and b.get("is_error"):
+            text = _text_of(b.get("content")).strip()
+            if text:
+                out.append(f"Tool error: {text[:TOOL_ERROR_CHARS]}")
+    return out
+
+
 def transcript_text(path: Path, limit: int = TRANSCRIPT_CHARS) -> str:
+    """The conversation and its tool errors; a long one keeps its start and its end."""
     parts = []
     for row in _rows(path):
         kind = row.get("type")
-        if kind == "user" and not _is_prompt(row):
+        if row.get("isSidechain") or kind not in ("user", "assistant"):
             continue
-        if kind != "user" and (kind != "assistant" or row.get("isSidechain")):
+        if kind == "user" and not _is_prompt(row):
+            if not row.get("isMeta") and not row.get("isCompactSummary"):
+                parts.extend(_tool_errors(row))
             continue
         text = _text_of((row.get("message") or {}).get("content")).strip()
         if not text:
             continue
         parts.append(f"{'Person' if kind == 'user' else 'Assistant'}: {text}")
     joined = "\n\n".join(parts)
-    return joined[-limit:]
+    if len(joined) <= limit:
+        return joined
+    head = int(limit * TRANSCRIPT_HEAD_SHARE)
+    gap = f"\n\n[… {len(joined) - limit} characters left out …]\n\n"
+    tail = max(limit - head - len(gap), 0)
+    return joined[:head] + gap + (joined[-tail:] if tail else "")
 
 
 def _idle_seconds() -> float:
@@ -402,7 +505,7 @@ def pending(cwd: str, transcript_dir: str, current: str, *, now: float | None = 
     found.sort(reverse=True)
     out = []
     for _mtime, sid, path in found:
-        if user_turns(path) < MIN_TURNS:
+        if not _worth_harvesting(path):
             ledger["sessions"][sid] = {"at": now, "result": "skipped-short"}
             continue
         out.append({"session": sid, "path": str(path)})
