@@ -45,8 +45,10 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -567,18 +569,23 @@ def pending(cwd: str, transcript_dir: str, current: str, *, now: float | None = 
 
 def _retention_days() -> float:
     try:
-        return float(os.environ.get("QUOIN_TRANSCRIPT_RETENTION_DAYS", RETENTION_DAYS))
+        days = float(os.environ.get("QUOIN_TRANSCRIPT_RETENTION_DAYS", RETENTION_DAYS))
     except ValueError:
         return RETENTION_DAYS
+    if not math.isfinite(days):
+        return RETENTION_DAYS
+    return days if days <= 0 else max(days, 1.0)
 
 
 def prune(cwd: str, transcript_dir: str, current: str, *, now: float | None = None) -> dict:
     """Delete this project's transcripts past the retention age that were already harvested.
 
-    A transcript goes only when the ledger records it (harvested or skipped) and
-    it has not changed for the retention period; the current session and any
-    transcript still waiting for its harvest are kept. A retention of zero or
-    less turns pruning off.
+    A transcript goes only when the ledger records it (harvested or skipped)
+    after its last write and it has not changed for the retention period; the
+    current session, any transcript still waiting for its harvest and one that
+    grew after its harvest are kept, along with the sidecar folder of each kept
+    transcript. A retention of zero or less turns pruning off. The ledger is
+    only read: harvest writes it concurrently at session start.
     """
     days = _retention_days()
     if days <= 0:
@@ -593,7 +600,8 @@ def prune(cwd: str, transcript_dir: str, current: str, *, now: float | None = No
             mtime = path.stat().st_mtime
         except OSError:
             continue
-        if sid == current or sid not in ledger["sessions"] or mtime >= cutoff:
+        entry = ledger["sessions"].get(sid)
+        if sid == current or not isinstance(entry, dict) or mtime >= cutoff or entry.get("at", 0) < mtime:
             kept += 1
             continue
         try:
@@ -601,11 +609,10 @@ def prune(cwd: str, transcript_dir: str, current: str, *, now: float | None = No
         except OSError:
             kept += 1
             continue
+        sidecar = path.with_suffix("")
+        if sidecar.is_dir() and not sidecar.is_symlink():
+            shutil.rmtree(sidecar, ignore_errors=True)
         removed.append(sid)
-    if removed:
-        for sid in removed:
-            ledger["sessions"].pop(sid, None)
-        _save_ledger(art, ledger)
     return {"removed": sorted(removed), "kept": kept}
 
 

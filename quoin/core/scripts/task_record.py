@@ -713,7 +713,7 @@ def _start_daily_pass(art: Path, cwd: str, session: str, transcript: str | None)
         "--lock-file", str(capture_dir(art) / "daily-pass.lock"),
     ])
     harvest = Path(__file__).resolve().parent / "harvest.py"
-    if transcript and harvest.is_file():
+    if transcript and Path(transcript).is_absolute() and harvest.is_file():
         _spawn([
             sys.executable, str(harvest), "prune", "--cwd", cwd,
             "--transcript-dir", str(Path(transcript).parent), "--current", session,

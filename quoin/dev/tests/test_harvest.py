@@ -233,7 +233,7 @@ def test_prune_removes_only_old_harvested_transcripts(proj, tmp_path, monkeypatc
     tdir.mkdir()
     now = time.time()
     old = now - 31 * 86400
-    for name in ("harvested", "skipped", "unharvested", "current", "recent"):
+    for name in ("harvested", "skipped", "unharvested", "current", "recent", "grew"):
         _transcript(tdir / f"{name}.jsonl", ["one"])
         os.utime(tdir / f"{name}.jsonl", (old, old))
     recent = now - 29 * 86400
@@ -244,12 +244,17 @@ def test_prune_removes_only_old_harvested_transcripts(proj, tmp_path, monkeypatc
         for sid, result in (("harvested", "deferred:1"), ("skipped", "skipped-short"),
                             ("current", "compaction:0"), ("recent", "deferred:0"))
     }})
+    ledger = hv._load_ledger(art)
+    ledger["sessions"]["grew"] = {"at": old - 3600, "result": "compaction:1"}
+    hv._save_ledger(art, ledger)
+    (tdir / "harvested" / "subagents").mkdir(parents=True)
+    (tdir / "harvested" / "subagents" / "agent-1.jsonl").write_text("{}\n")
 
     out = hv.prune(str(proj), str(tdir), "current", now=now)
 
-    assert out == {"removed": ["harvested", "skipped"], "kept": 3}
-    assert sorted(p.stem for p in tdir.glob("*.jsonl")) == ["current", "recent", "unharvested"]
-    assert set(hv._load_ledger(art)["sessions"]) == {"current", "recent"}
+    assert out == {"removed": ["harvested", "skipped"], "kept": 4}
+    assert sorted(p.stem for p in tdir.glob("*.jsonl")) == ["current", "grew", "recent", "unharvested"]
+    assert not (tdir / "harvested").exists()
 
 
 def test_prune_follows_the_retention_setting(proj, tmp_path, monkeypatch):
@@ -264,6 +269,8 @@ def test_prune_follows_the_retention_setting(proj, tmp_path, monkeypatch):
     monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "0")
     assert hv.prune(str(proj), str(tdir), "", now=now)["removed"] == []
     monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "not a number")
+    assert hv.prune(str(proj), str(tdir), "", now=now)["removed"] == []
+    monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "nan")
     assert hv.prune(str(proj), str(tdir), "", now=now)["removed"] == []
     monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "7")
     out = subprocess.run(
