@@ -8,7 +8,8 @@
 # mod marks its sessions and task_record.py leaves those alone. PostToolUse on
 # Bash records a PR opened with gh pr create and runs the discovery check after
 # a commit; SessionStart also checks, in the background, whether the PRs of
-# tasks in review have merged.
+# tasks in review have merged, and once a day promotes the finished days'
+# insights to lessons-learned.md (sleep_score.py --auto).
 #
 # Fail-OPEN: any error → exit 0.
 

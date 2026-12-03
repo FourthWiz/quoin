@@ -342,3 +342,67 @@ def test_decision_command_writes_the_same_line(repo):
     line = (_art(repo) / "feat-cli-decide" / "journal.md").read_text().splitlines()[-1]
     stamp = line.split(" [", 1)[0][2:]
     assert line + "\n" == tr.decision_line("c1", "sqlite", "postgres", "a single local user needs no server", at=stamp)
+
+
+def test_daily_pass_runs_once_a_day(repo, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tr, "_spawn", calls.append)
+    monkeypatch.delenv("QUOIN_DAILY_PASS_DISABLE", raising=False)
+    base = {"session_id": "dp", "cwd": str(repo)}
+    _hook("session-start", {**base, "source": "startup"})
+    assert not any("--auto" in argv for argv in calls)  # no daily insights kept here
+
+    (_art(repo) / "memory" / "daily").mkdir(parents=True)
+    _hook("session-start", {**base, "source": "startup"})
+    _hook("session-start", {**base, "source": "resume"})
+    passes = [argv for argv in calls if "--auto" in argv]
+    assert len(passes) == 1
+    assert passes[0][1].endswith("sleep_score.py")
+    stamp = json.loads((_art(repo) / ".capture" / "daily-pass.json").read_text())
+    assert stamp == {"date": __import__("datetime").date.today().isoformat()}
+
+    assert tr.claim_daily_pass(_art(repo), "2999-01-01") is True
+    assert tr.claim_daily_pass(_art(repo), "2999-01-01") is False
+    monkeypatch.setenv("QUOIN_DAILY_PASS_DISABLE", "1")
+    assert tr.claim_daily_pass(_art(repo), "2999-01-02") is False
+
+
+def test_next_day_start_promotes_yesterdays_lesson(repo, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.delenv("QUOIN_DAILY_PASS_DISABLE", raising=False)
+
+    def run_pass(argv):
+        if "--auto" in argv:
+            subprocess.run([*argv, "--no-index"], check=True, capture_output=True)
+
+    monkeypatch.setattr(tr, "_spawn", run_pass)
+    daily = _art(repo) / "memory" / "daily"
+    daily.mkdir(parents=True)
+    today = dt.date.today()
+    for back, insight, mark in (
+        (1, "Pin rootdir in pytest.ini so vendored tests are never collected.", "yes"),
+        (2, "Vendored tests ran under pytest until rootdir was set.", "maybe"),
+    ):
+        day = (today - dt.timedelta(days=back)).isoformat()
+        (daily / f"insights-{day}.md").write_text(
+            f"## 10:00 — feat-x\n**Type:** gotcha\n**Insight:** {insight}\n"
+            f"**Applies to:** /implement\n**Promote?:** {mark}\n",
+            encoding="utf-8",
+        )
+    (_art(repo) / ".capture").mkdir()
+    yesterday = (today - dt.timedelta(days=1)).isoformat()
+    (_art(repo) / ".capture" / "daily-pass.json").write_text(json.dumps({"date": yesterday}))
+
+    base = {"session_id": "nd", "cwd": str(repo)}
+    _hook("session-start", {**base, "source": "startup"})
+    lessons = _art(repo) / "memory" / "lessons-learned.md"
+    text = lessons.read_text(encoding="utf-8")
+    assert f"## {yesterday} — feat-x\n" in text
+    assert "**Lesson:** Pin rootdir in pytest.ini so vendored tests are never collected." in text
+
+    (daily / f"insights-{yesterday}.md").write_text(
+        "## 11:00 — feat-x\n**Type:** gotcha\n**Insight:** Something new that would be promoted.\n"
+        "**Applies to:** /implement\n**Promote?:** yes\n", encoding="utf-8")
+    _hook("session-start", {**base, "source": "startup"})
+    assert lessons.read_text(encoding="utf-8") == text

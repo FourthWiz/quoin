@@ -671,6 +671,48 @@ def _spawn(argv: list[str]) -> None:
     )
 
 
+def _daily_pass_stamp(art: Path) -> Path:
+    return capture_dir(art) / "daily-pass.json"
+
+
+def claim_daily_pass(art: Path, today: str | None = None) -> bool:
+    """Record today's daily pass; False when it already ran today or is off.
+
+    Only projects that keep daily insights files take part, and
+    QUOIN_DAILY_PASS_DISABLE=1 turns the pass off.
+    """
+    if os.environ.get("QUOIN_DAILY_PASS_DISABLE") == "1":
+        return False
+    if not (art / "memory" / "daily").is_dir():
+        return False
+    today = today or _dt.date.today().isoformat()
+    stamp = _daily_pass_stamp(art)
+    try:
+        if json.loads(stamp.read_text(encoding="utf-8")).get("date") == today:
+            return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    _ensure_capture_dir(art)
+    tmp = stamp.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"date": today}) + "\n", encoding="utf-8")
+    os.replace(tmp, stamp)
+    return True
+
+
+def _start_daily_pass(art: Path) -> None:
+    """Promote and archive finished days' insights in the background."""
+    script = Path(__file__).resolve().parents[2] / "scripts" / "sleep_score.py"
+    if not script.is_file() or not claim_daily_pass(art):
+        return
+    memory = art / "memory"
+    _spawn([
+        sys.executable, str(script), "--auto",
+        "--scan-dir", str(memory / "daily"),
+        "--lessons-file", str(memory / "lessons-learned.md"),
+        "--lock-file", str(capture_dir(art) / "daily-pass.lock"),
+    ])
+
+
 def mark_mod(session: str) -> None:
     marker = _mod_marker(session)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -795,10 +837,11 @@ def hook(event: str, data: dict) -> str:
         if source not in ("startup", "resume"):
             return ""
         _spawn([sys.executable, str(Path(__file__).resolve()), "lifecycle", "--cwd", cwd])
-        if (artifacts_dir(cwd) / "memory" / "discovery-dirty").is_file():
-            script = Path(__file__).resolve().parent / "gen_rules.py"
-            _spawn([sys.executable, str(script), "--if-dirty", "--project-root", str(artifacts_dir(cwd).parent)])
         art = artifacts_dir(cwd)
+        if (art / "memory" / "discovery-dirty").is_file():
+            script = Path(__file__).resolve().parent / "gen_rules.py"
+            _spawn([sys.executable, str(script), "--if-dirty", "--project-root", str(art.parent)])
+        _start_daily_pass(art)
         state = load_state(art, session)
         task = None
         if state and state.get("kind") == "task":

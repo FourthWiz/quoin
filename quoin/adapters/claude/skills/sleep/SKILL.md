@@ -203,6 +203,17 @@ Additional subcommands:
 - `--purge --older-than 90d` — list `forgotten/` files older than threshold for confirmed deletion. See `## --purge --older-than 90d`.
 - `--quiet-forget` — suppress per-entry confirmation for soft-forget candidates whose score is at or above `forget_quiet_floor` (default: 4).
 
+## Automatic daily pass (`sleep_score.py --auto`)
+
+Consolidation also runs without this skill. The task-record session-start hook (`core/scripts/task_record.py hook session-start`, on `startup`/`resume`) starts `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/sleep_score.py --auto` in the background at most once per day per project, independent of `/end_of_day`. The day is stamped in `.workflow_artifacts/.capture/daily-pass.json` (`{"date": "YYYY-MM-DD"}`), so a second session start the same day does nothing. Only projects with a `.workflow_artifacts/memory/daily/` folder take part; `QUOIN_DAILY_PASS_DISABLE=1` turns the pass off.
+
+The pass scores the same 30-day window as Step 2 and, with no per-entry confirmation:
+- appends each promote-bucket entry from a day before today to `lessons-learned.md` in the Step 4 block format (`## <entry date> — <task>`, `**What happened:**`, `**Lesson:**`, `**Applies to:**`), taking the task from the entry heading and the text from its `What happened` / `Insight` fields;
+- archives forget-bucket entries whose score is at or above `forget_quiet_floor` to `forgotten/<today>.md`, exactly as `--quiet-forget` does in Step 5;
+- leaves every other entry where it is.
+
+Today's insights file is still being written, so it only feeds the scoring of older entries. Workflow-friction entries are left for `/end_of_day` review. Entries already in `lessons-learned.md` (Step 3 dedup, or the same lesson text) and entries already archived are skipped, so a rerun writes nothing new. The post-install dry-run window (`sleep_dryrun_start.txt`) does not block the automatic pass. After promoting, it refreshes the search index as in Step 5b. It prints a JSON summary (`promoted`, `forgotten`, `already`, `left`).
+
 ## Scan scope
 
 Files `/sleep` reads:
