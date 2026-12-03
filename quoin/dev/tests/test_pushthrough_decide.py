@@ -249,3 +249,10 @@ def test_escaped_title_truncation_never_cuts_an_entity():
 def test_a_malformed_slack_id_is_not_rendered_as_a_mention():
     text = pt.nudge_text(PR, [{"display": "Eve", "slack_id": "!channel"}], "c", 1, "slack")
     assert "<@" not in text and "@Eve" in text
+
+
+def test_failing_check_with_unknown_required_set_and_no_compare_waits_instead_of_stopping():
+    unknown = ci("failing", failing=["optional-lint"], required_mode="all_unknown")
+    d = run(facts(behind_by=None, ci=unknown, partial_error=["compare unavailable: gh timed out"]))
+    assert pair(d) == ("wait", "gh_error")
+    assert pair(run(facts(behind_by=0, ci=unknown))) == ("stop", "ci_failed")

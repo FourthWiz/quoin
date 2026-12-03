@@ -466,3 +466,33 @@ def test_status_and_restart_flags_parse_through_the_cli(tmp_path):
     assert json.loads(done.stdout)["loop_status"] == "live"
     done = cli("restart", "--state", str(path), "--session", "new", "--live-jobs", "job-1")
     assert json.loads(done.stdout)["refusal"] == "not_stale"
+
+
+def test_marker_retries_are_capped(tmp_path):
+    path = gh_state(tmp_path, marker_pending=True, nudge_count=1, last_nudge_at=fk.stamp(NOW))
+    client = fk.FakeClient()
+    client.existing_comment = None
+    client.upsert_errors = [True] * 10
+    for i in range(pt.MARKER_RETRY_MAX + 2):
+        tick(path, client, minutes(i + 1))
+    assert client.count("upsert_marker_comment") == pt.MARKER_RETRY_MAX
+    assert load(path)["marker_pending"] is False
+
+
+def test_tick_holds_a_sidecar_lock_while_it_runs(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    path = make(tmp_path)
+    seen = []
+
+    class Probe(fk.FakeClient):
+        def pr_facts(self, *a, **kw):
+            with open(str(path) + ".lock", "a") as other:
+                try:
+                    fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("free")
+                except OSError:
+                    seen.append("held")
+            return super().pr_facts(*a, **kw)
+
+    tick(path, Probe(facts()))
+    assert seen == ["held"]

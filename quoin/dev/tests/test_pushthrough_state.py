@@ -472,3 +472,11 @@ def test_a_failed_save_removes_its_temp_file(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         pt.save_state(path, fk.state_dict())
     assert list(tmp_path.iterdir()) == []
+
+
+def test_load_state_rejects_odd_loop_id_and_slack_thread(tmp_path):
+    for overrides in ({"loop_id": "x --> <!-- y"}, {"loop_id": None}, {"slack_thread": "C1"},
+                      {"slack_thread": {"channel_id": 5}}):
+        with pytest.raises(pt.StateError):
+            pt.load_state(fk.write_state(tmp_path / "s.json", **overrides))
+    assert pt.load_state(fk.write_state(tmp_path / "s.json", slack_thread=None))["slack_thread"] is None

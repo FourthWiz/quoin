@@ -300,3 +300,10 @@ def test_the_paginated_comment_listing_gets_a_longer_timeout():
     r2.add(["gh", "api", "user"], 0, "me\n")
     client(r2).viewer_login()
     assert r2.calls[0]["timeout"] is None
+
+
+def test_find_marker_pr_url_ignores_non_object_json():
+    r = fk.FakeRunner()
+    r.add(["gh", "repo", "view"], 0, '{"nameWithOwner": "o/r"}')
+    r.add(["gh", "pr", "view"], 0, "[1, 2]")
+    assert client(r).pr_url_for_branch("feat/x") is None

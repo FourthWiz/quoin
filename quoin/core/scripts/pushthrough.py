@@ -48,6 +48,7 @@ either a reduced ``ci`` block or the raw ``checks`` rollup plus ``required``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime as _dt
 import json
@@ -63,6 +64,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import task_record  # noqa: E402
+
+try:
+    import fcntl
+except ImportError:  # not POSIX
+    fcntl = None
 
 try:
     from zoneinfo import ZoneInfo as _ZoneInfo
@@ -84,6 +90,8 @@ NUDGE_MAX_CHARS = 280
 UPDATE_GUARD_MIN = 5
 GH_TIMEOUT_S = 30
 GH_LIST_TIMEOUT_S = 120
+MARKER_RETRY_MAX = 5
+_LOOP_ID_RE = re.compile(r"^pt-\d{8}T\d{6}Z-[A-Za-z0-9_.-]+-[A-Za-z0-9_.-]+-\d+$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SLACK_ID_RE = re.compile(r"^[UW][A-Z0-9]+$")
 
@@ -526,9 +534,13 @@ def decide(facts, settings, history, now):
     if (pr.get("merge_state") or "").upper() == "DIRTY" or (pr.get("mergeable") or "").upper() == "CONFLICTING":
         return _result("stop", "conflict")
     ci = _facts_ci(facts, history, now)
-    if ci["state"] == "failing":
-        return _result("stop", "ci_failed", ", ".join(ci["failing"]))
     behind = facts.get("behind_by")
+    if ci["state"] == "failing":
+        if behind is None and ci.get("required_mode") == "all_unknown":
+            # A timed-out pass never learned which checks are required, so a
+            # failing optional check must not stop the loop for good.
+            return gh_error_outcome(mode, streak, "; ".join(facts.get("partial_error") or []) or "compare unavailable")
+        return _result("stop", "ci_failed", ", ".join(ci["failing"]))
     if behind is None:
         return gh_error_outcome(mode, streak, "; ".join(facts.get("partial_error") or []) or "compare unavailable")
     if behind > 0:
@@ -708,9 +720,10 @@ class GhClient:
         if rc != 0:
             return None
         try:
-            return json.loads(out).get("url")
+            data = json.loads(out)
         except ValueError:
             return None
+        return data.get("url") if isinstance(data, dict) else None
 
     @staticmethod
     def pr_url(owner, repo, number):
@@ -911,6 +924,16 @@ def _check_state_fields(path, data):
             raise ValueError("marker_comment_id is not an integer")
         if repo_dir is not None and not isinstance(repo_dir, str):
             raise ValueError("repo_dir is not a string")
+        loop_id = data.get("loop_id")
+        if not isinstance(loop_id, str) or not _LOOP_ID_RE.match(loop_id):
+            raise ValueError("loop_id has an unexpected shape")
+        thread = data.get("slack_thread")
+        if thread is not None and not isinstance(thread, dict):
+            raise ValueError("slack_thread is not an object")
+        if isinstance(thread, dict):
+            for key in ("channel_id", "thread_ts", "permalink"):
+                if thread.get(key) is not None and not isinstance(thread.get(key), str):
+                    raise ValueError("slack_thread %s is not a string" % key)
     except ValueError as exc:
         raise StateError("state %s is invalid: %s" % (path, exc))
 
@@ -1313,8 +1336,32 @@ def _refresh_marker(state, client, change=None):
     state["marker_comment_id"] = client.upsert_marker_comment(pr["owner"], pr["repo"], pr["number"], state.get("marker_comment_id"), body)
 
 
+@contextlib.contextmanager
+def _state_lock(state_file):
+    """Serialise passes over one state file; a no-op where flock is unavailable."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = str(state_file) + ".lock"
+    try:
+        handle = open(lock_path, "a")
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        handle.close()
+
+
 def tick(state_file, now, client):
     """One local pass: read GitHub, decide, act, and persist what happened."""
+    with _state_lock(state_file):
+        return _tick(state_file, now, client)
+
+
+def _tick(state_file, now, client):
     out = _paths(state_file)
     try:
         state = load_state(state_file)
@@ -1338,11 +1385,17 @@ def tick(state_file, now, client):
             state["pending_nudge"] = None
             _event(state, now, "note", "pending_nudge_assumed_sent")
     if state.get("marker_pending"):
-        try:
-            _refresh_marker(state, client)
+        tries = int(state.get("marker_retries") or 0)
+        if tries >= MARKER_RETRY_MAX:
             state["marker_pending"] = False
-        except GhError:
-            pass
+            _event(state, now, "note", "marker_retry_abandoned")
+        else:
+            try:
+                _refresh_marker(state, client)
+                state["marker_pending"] = False
+                state["marker_retries"] = 0
+            except GhError:
+                state["marker_retries"] = tries + 1
     pr = state["pr"]
     base_update = (state.get("last_base_update") or {}).get("at")
     try:
@@ -1417,6 +1470,7 @@ def tick(state_file, now, client):
                     _refresh_marker(state, client, change)
                 except GhError:
                     state["marker_pending"] = True
+                    state["marker_retries"] = 0
                     decision["marker_pending"] = True
     if decision["action"] == "stop":
         out["report"] = _stop_in_state(state, decision["reason"], _final_state(facts), now, client, extra)
