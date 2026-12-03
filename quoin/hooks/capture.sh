@@ -9,7 +9,8 @@
 # Bash records a PR opened with gh pr create and runs the discovery check after
 # a commit; SessionStart also checks, in the background, whether the PRs of
 # tasks in review have merged, and once a day promotes the finished days'
-# insights to lessons-learned.md (sleep_score.py --auto).
+# insights to lessons-learned.md (sleep_score.py --auto) and deletes harvested
+# transcripts older than 30 days (harvest.py prune).
 #
 # Fail-OPEN: any error → exit 0.
 

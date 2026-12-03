@@ -26,6 +26,12 @@ Subcommands (JSON on stdout unless noted):
                       near-duplicates are dropped; marks the session harvested
   pending             transcripts of this project not yet harvested
   transcript-text     a transcript reduced to the conversation (plain text)
+  prune               delete transcripts of this project older than
+                      QUOIN_TRANSCRIPT_RETENTION_DAYS (30) that the ledger
+                      records as harvested or skipped; never the current
+                      session or one still pending. Claude Code's own
+                      cleanupPeriodDays is left alone and can still delete an
+                      unharvested transcript once it reaches that age.
   mark                record a session as harvested or skipped
   list                inbox entries (pending only unless --all)
   accept / reject     settle one inbox entry; accept appends it to its target
@@ -59,6 +65,7 @@ FIRST_RUN_LOOKBACK = 24 * 3600
 TRANSCRIPT_CHARS = 80_000
 TRANSCRIPT_HEAD_SHARE = 0.25
 TOOL_ERROR_CHARS = 1_500
+RETENTION_DAYS = 30
 DAILY_HEADER = (
     "# Daily Insights — {date}\n\n"
     "Scratchpad for patterns, gotchas, and decisions captured during task work.\n"
@@ -558,6 +565,50 @@ def pending(cwd: str, transcript_dir: str, current: str, *, now: float | None = 
     return out
 
 
+def _retention_days() -> float:
+    try:
+        return float(os.environ.get("QUOIN_TRANSCRIPT_RETENTION_DAYS", RETENTION_DAYS))
+    except ValueError:
+        return RETENTION_DAYS
+
+
+def prune(cwd: str, transcript_dir: str, current: str, *, now: float | None = None) -> dict:
+    """Delete this project's transcripts past the retention age that were already harvested.
+
+    A transcript goes only when the ledger records it (harvested or skipped) and
+    it has not changed for the retention period; the current session and any
+    transcript still waiting for its harvest are kept. A retention of zero or
+    less turns pruning off.
+    """
+    days = _retention_days()
+    if days <= 0:
+        return {"removed": [], "kept": 0}
+    art = artifacts(cwd)
+    ledger = _load_ledger(art)
+    cutoff = (now or time.time()) - days * 86400
+    removed, kept = [], 0
+    for path in Path(transcript_dir).glob("*.jsonl"):
+        sid = path.stem
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if sid == current or sid not in ledger["sessions"] or mtime >= cutoff:
+            kept += 1
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            kept += 1
+            continue
+        removed.append(sid)
+    if removed:
+        for sid in removed:
+            ledger["sessions"].pop(sid, None)
+        _save_ledger(art, ledger)
+    return {"removed": sorted(removed), "kept": kept}
+
+
 # --- command line ----------------------------------------------------------
 
 
@@ -572,6 +623,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--task", default="")
     p.add_argument("--source", required=True, choices=["compaction", "pr", "deferred"])
     p = sub.add_parser("pending")
+    p.add_argument("--cwd", default=os.getcwd())
+    p.add_argument("--transcript-dir", required=True)
+    p.add_argument("--current", default="")
+    p = sub.add_parser("prune")
     p.add_argument("--cwd", default=os.getcwd())
     p.add_argument("--transcript-dir", required=True)
     p.add_argument("--current", default="")
@@ -600,6 +655,8 @@ def main(argv: list[str] | None = None) -> int:
         out = add(args.cwd, args.session, args.task, args.source, sys.stdin.read())
     elif args.cmd == "pending":
         out = pending(args.cwd, args.transcript_dir, args.current)
+    elif args.cmd == "prune":
+        out = prune(args.cwd, args.transcript_dir, args.current)
     elif args.cmd == "mark":
         mark(args.cwd, args.session, args.result)
         out = {"ok": True}

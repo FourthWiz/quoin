@@ -358,6 +358,7 @@ def test_daily_pass_runs_once_a_day(repo, monkeypatch):
     passes = [argv for argv in calls if "--auto" in argv]
     assert len(passes) == 1
     assert passes[0][1].endswith("sleep_score.py")
+    assert not any("prune" in argv for argv in calls)  # no transcript path given
     stamp = json.loads((_art(repo) / ".capture" / "daily-pass.json").read_text())
     assert stamp == {"date": __import__("datetime").date.today().isoformat()}
 
@@ -365,6 +366,23 @@ def test_daily_pass_runs_once_a_day(repo, monkeypatch):
     assert tr.claim_daily_pass(_art(repo), "2999-01-01") is False
     monkeypatch.setenv("QUOIN_DAILY_PASS_DISABLE", "1")
     assert tr.claim_daily_pass(_art(repo), "2999-01-02") is False
+
+
+def test_daily_pass_prunes_this_projects_transcripts(repo, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(tr, "_spawn", calls.append)
+    monkeypatch.delenv("QUOIN_DAILY_PASS_DISABLE", raising=False)
+    (_art(repo) / "memory" / "daily").mkdir(parents=True)
+    transcript = tmp_path / "projects" / "proj" / "pr.jsonl"
+    base = {"session_id": "pr", "cwd": str(repo), "transcript_path": str(transcript)}
+    _hook("session-start", {**base, "source": "startup"})
+    _hook("session-start", {**base, "source": "startup"})
+    prunes = [argv for argv in calls if "prune" in argv]
+    assert len(prunes) == 1
+    argv = prunes[0]
+    assert argv[1].endswith("harvest.py")
+    assert argv[argv.index("--transcript-dir") + 1] == str(transcript.parent)
+    assert argv[argv.index("--current") + 1] == "pr"
 
 
 def test_next_day_start_promotes_yesterdays_lesson(repo, monkeypatch):

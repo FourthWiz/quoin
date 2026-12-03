@@ -699,8 +699,9 @@ def claim_daily_pass(art: Path, today: str | None = None) -> bool:
     return True
 
 
-def _start_daily_pass(art: Path) -> None:
-    """Promote and archive finished days' insights in the background."""
+def _start_daily_pass(art: Path, cwd: str, session: str, transcript: str | None) -> None:
+    """In the background: promote and archive finished days' insights, and
+    delete harvested transcripts past the retention age."""
     script = Path(__file__).resolve().parents[2] / "scripts" / "sleep_score.py"
     if not script.is_file() or not claim_daily_pass(art):
         return
@@ -711,6 +712,12 @@ def _start_daily_pass(art: Path) -> None:
         "--lessons-file", str(memory / "lessons-learned.md"),
         "--lock-file", str(capture_dir(art) / "daily-pass.lock"),
     ])
+    harvest = Path(__file__).resolve().parent / "harvest.py"
+    if transcript and harvest.is_file():
+        _spawn([
+            sys.executable, str(harvest), "prune", "--cwd", cwd,
+            "--transcript-dir", str(Path(transcript).parent), "--current", session,
+        ])
 
 
 def mark_mod(session: str) -> None:
@@ -841,7 +848,7 @@ def hook(event: str, data: dict) -> str:
         if (art / "memory" / "discovery-dirty").is_file():
             script = Path(__file__).resolve().parent / "gen_rules.py"
             _spawn([sys.executable, str(script), "--if-dirty", "--project-root", str(art.parent)])
-        _start_daily_pass(art)
+        _start_daily_pass(art, cwd, session, data.get("transcript_path"))
         state = load_state(art, session)
         task = None
         if state and state.get("kind") == "task":

@@ -145,6 +145,14 @@ scores them. Instruction edits land in `.workflow_artifacts/memory/inbox.md`
 and take effect only when you accept them: `/quoin-inbox` opens a pane where
 `a` accepts (appending to the named instruction file) and `x` rejects.
 
+Once a day, at the first session start, the plugin deletes this project's
+transcripts (`~/.claude/projects/<project>/*.jsonl`) older than 30 days
+(`QUOIN_TRANSCRIPT_RETENTION_DAYS`; `0` turns it off), but only those already
+harvested or skipped; the current session and any transcript still waiting for
+its harvest stay. Claude Code's own `cleanupPeriodDays` is left as it is, and
+it can still delete a transcript that was never harvested once it reaches that
+age.
+
 A task follows its PRs. `gh pr create` records the PR and moves the task to
 review once every repository it touched has one; at session start the plugin
 checks, in the background, whether those PRs have merged and archives the task

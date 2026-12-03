@@ -227,6 +227,53 @@ def _worked_transcript(path, prompt, calls, error=None):
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
 
 
+def test_prune_removes_only_old_harvested_transcripts(proj, tmp_path, monkeypatch):
+    monkeypatch.delenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", raising=False)
+    tdir = tmp_path / "transcripts"
+    tdir.mkdir()
+    now = time.time()
+    old = now - 31 * 86400
+    for name in ("harvested", "skipped", "unharvested", "current", "recent"):
+        _transcript(tdir / f"{name}.jsonl", ["one"])
+        os.utime(tdir / f"{name}.jsonl", (old, old))
+    recent = now - 29 * 86400
+    os.utime(tdir / "recent.jsonl", (recent, recent))
+    art = proj / ".workflow_artifacts"
+    hv._save_ledger(art, {"since": 0, "sessions": {
+        sid: {"at": old, "result": result}
+        for sid, result in (("harvested", "deferred:1"), ("skipped", "skipped-short"),
+                            ("current", "compaction:0"), ("recent", "deferred:0"))
+    }})
+
+    out = hv.prune(str(proj), str(tdir), "current", now=now)
+
+    assert out == {"removed": ["harvested", "skipped"], "kept": 3}
+    assert sorted(p.stem for p in tdir.glob("*.jsonl")) == ["current", "recent", "unharvested"]
+    assert set(hv._load_ledger(art)["sessions"]) == {"current", "recent"}
+
+
+def test_prune_follows_the_retention_setting(proj, tmp_path, monkeypatch):
+    tdir = tmp_path / "transcripts"
+    tdir.mkdir()
+    now = time.time()
+    _transcript(tdir / "a.jsonl", ["one"])
+    week = now - 8 * 86400
+    os.utime(tdir / "a.jsonl", (week, week))
+    hv._save_ledger(proj / ".workflow_artifacts", {"since": 0, "sessions": {"a": {"at": week, "result": "deferred:0"}}})
+
+    monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "0")
+    assert hv.prune(str(proj), str(tdir), "", now=now)["removed"] == []
+    monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "not a number")
+    assert hv.prune(str(proj), str(tdir), "", now=now)["removed"] == []
+    monkeypatch.setenv("QUOIN_TRANSCRIPT_RETENTION_DAYS", "7")
+    out = subprocess.run(
+        [sys.executable, str(SCRIPT), "prune", "--cwd", str(proj), "--transcript-dir", str(tdir)],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(out.stdout) == {"removed": ["a"], "kept": 0}
+    assert not (tdir / "a.jsonl").exists()
+
+
 def test_one_prompt_transcript_with_tool_work_is_harvested(proj, tmp_path):
     tdir = tmp_path / "transcripts"
     tdir.mkdir()
