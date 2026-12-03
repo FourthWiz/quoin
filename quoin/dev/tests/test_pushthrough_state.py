@@ -480,3 +480,69 @@ def test_load_state_rejects_odd_loop_id_and_slack_thread(tmp_path):
         with pytest.raises(pt.StateError):
             pt.load_state(fk.write_state(tmp_path / "s.json", **overrides))
     assert pt.load_state(fk.write_state(tmp_path / "s.json", slack_thread=None))["slack_thread"] is None
+
+
+# --- dry run, restart over a stopped loop, argument typing ---------------------
+
+
+def test_init_dry_run_writes_nothing_and_still_refuses(proj):
+    out = do_init(proj, dry_run=True)
+    assert out["ok"] is True and out["dry_run"] is True
+    assert not (proj / ".workflow_artifacts" / ".pushthrough").exists()
+    assert list((proj / ".workflow_artifacts").rglob("*.lock")) == []
+    assert do_init(proj, dry_run=True, channel="mail")["refusal"] == "bad_option"
+    assert do_init(proj, fk.FakeClient(fk.facts(pr={"is_draft": True})), dry_run=True)["refusal"] == "draft"
+    fk.write_state(proj / ".workflow_artifacts" / ".pushthrough" / "o__r__7.json", owner_session="s1")
+    assert do_init(proj, dry_run=True)["refusal"] == "active_loop"
+
+
+@pytest.mark.parametrize("client_facts, code", [
+    (fk.facts(ci=fk.ci("failing", failing=["build"])), "ci_failing"),
+    (fk.facts(pr={"state": "MERGED"}), "goal_already_met"),
+])
+def test_init_dry_run_keeps_the_pr_refusals(proj, client_facts, code):
+    assert do_init(proj, fk.FakeClient(client_facts), dry_run=True)["refusal"] == code
+
+
+def test_a_stopped_loop_needs_replace_and_dry_run_writes_nothing(proj):
+    path = proj / ".workflow_artifacts" / ".pushthrough" / "o__r__7.json"
+    fk.write_state(path, stopped={"at": fk.stamp(NOW), "reason": "cap", "final_state": "open"})
+    before = path.read_text(encoding="utf-8")
+    assert do_init(proj)["refusal"] == "stale_loop"
+    out = do_init(proj, dry_run=True, replace=True)
+    assert out["ok"] is True and path.read_text(encoding="utf-8") == before
+    assert do_init(proj, replace=True)["ok"] is True
+
+
+def test_find_reports_the_stop_reason_of_a_stopped_loop(proj):
+    path = proj / ".workflow_artifacts" / ".pushthrough" / "o__r__7.json"
+    stopped = {"at": fk.stamp(NOW), "reason": "cap", "final_state": "open"}
+    fk.write_state(path, stopped=stopped)
+    loop = pt.find(str(proj), str(proj), "o/r#7", "s1", [], NOW, fk.FakeClient())["loop"]
+    assert loop["status"] == "stopped" and loop["stopped"] == stopped
+
+
+def test_init_creates_the_state_folder_before_locking(proj):
+    out = do_init(proj)
+    assert out["ok"] and (proj / ".workflow_artifacts" / ".pushthrough" / "o__r__7.json.lock").exists()
+
+
+@pytest.mark.parametrize("key", ["thread_ts", "channel_id", "permalink"])
+def test_init_refuses_a_non_string_thread_field(proj, key):
+    thread = {"channel_id": "C1", "thread_ts": "1.2", "permalink": "https://x"}
+    thread[key] = 1700.5
+    assert do_init(proj, slack_thread=thread)["refusal"] == "bad_option"
+
+
+def test_init_cli_reads_json_arguments_from_files(proj, tmp_path, monkeypatch):
+    recipients = tmp_path / "r.json"
+    recipients.write_text(json.dumps([{"display": "O'Neil", "slack_id": "U1"}]), encoding="utf-8")
+    thread = tmp_path / "t.json"
+    thread.write_text(json.dumps({"channel_id": "C1", "thread_ts": "1.2", "permalink": "https://x"}), encoding="utf-8")
+    monkeypatch.setattr(pt, "_client_for", lambda *a, **k: fk.FakeClient())
+    args = pt._build_parser().parse_args([
+        "init", "--pr", "o/r#7", "--mode", "local", "--channel", "slack", "--recipients", "@" + str(recipients),
+        "--slack-thread", "@" + str(thread), "--cwd", str(proj), "--repo", str(proj), "--dry-run", "--session", "s1",
+    ])
+    out = pt._dispatch(args, NOW)
+    assert out["ok"] is True and out["dry_run"] is True and out["recipients"][0]["display"] == "O'Neil"

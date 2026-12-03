@@ -37,6 +37,11 @@ JSON shapes the skill reads, beyond the plain results:
   to post; GitHub carries ``"done": true`` because the review request was already
   re-sent. Nudge ``text`` is data: ``&``, ``<`` and ``>`` in titles and names are
   escaped and ``slack_id`` values are validated at ``init``.
+- ``init --dry-run`` runs every check and returns the normal payload plus
+  ``"dry_run": true`` without writing anything. ``--recipients`` and
+  ``--slack-thread`` take JSON or ``@file``; ``thread_ts``, ``channel_id`` and
+  ``permalink`` must be JSON strings.
+- ``find`` reports ``loop.stopped`` (reason, time, final state) for a stopped loop.
 - ``init`` refuses ``bad_option`` for the GitHub channel without a known login or
   without any recipient that has ``github_login`` / ``github_team``.
 
@@ -1069,6 +1074,7 @@ def find(cwd, repo_dir, pr_ref, session, live_jobs, now, client):
         "job_id": (state.get("local_loop") or {}).get("job_id"),
         "owner_session": state.get("owner_session"),
         "last_pass_at": state.get("last_pass_at"),
+        "stopped": state.get("stopped"),
     }
     return out
 
@@ -1099,8 +1105,13 @@ def init(
     session=None,
     live_jobs=None,
     replace=False,
+    dry_run=False,
 ):
-    """Validate the request and write the loop state; refusals are returned as data."""
+    """Validate the request and write the loop state; refusals are returned as data.
+
+    With ``dry_run`` every check runs but nothing is written, not even the state
+    folder or its lock file.
+    """
     if mode not in ("local", "cloud"):
         return _refuse("bad_option", "mode must be local or cloud")
     if channel not in ("slack", "github"):
@@ -1109,6 +1120,12 @@ def init(
         return _refuse("bad_option", "cap, interval and lifetime must be positive")
     if channel == "slack" and not slack_thread:
         return _refuse("bad_option", "the Slack channel needs --slack-thread")
+    if slack_thread is not None:
+        if not isinstance(slack_thread, dict):
+            return _refuse("bad_option", "slack thread must be a JSON object")
+        for key in ("channel_id", "thread_ts", "permalink"):
+            if slack_thread.get(key) is not None and not isinstance(slack_thread[key], str):
+                return _refuse("bad_option", "slack thread %s must be a JSON string" % key)
     try:
         win = parse_window(window or DEFAULT_WINDOW)
         zone = resolve_tz(tz, now)
@@ -1206,10 +1223,14 @@ def init(
         "ci_pending_since": None,
         "gh_error_streak": 0,
     }
-    save_state(path, state)
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _state_lock(path):
+            save_state(path, state)
     unknown = facts["ci"]["required_mode"] == "all_unknown"
     return {
         "ok": True,
+        "dry_run": bool(dry_run),
         "loop_id": loop_id,
         "pr": state["pr"],
         "mode": mode,
@@ -1234,22 +1255,26 @@ def restart(state_file, session, now, live_jobs=None):
     among them is not stale. Callers that cannot list jobs should run ``find``
     first and restart only what it calls stale.
     """
-    state = load_state(state_file)
-    status = _loop_status(state, session, live_jobs, now)
-    if status != "stale":
-        return _refuse("not_stale", "only a stale loop can be restarted (this one is %s)" % status)
-    state["owner_session"] = session
-    state["local_loop"] = None
-    state["pending_nudge"] = None
-    save_state(state_file, state)
-    return {"ok": True, "loop_id": state["loop_id"], "nudge_count": state["nudge_count"], "state_path": str(state_file)}
+    with _state_lock(state_file):
+        state = load_state(state_file)
+        status = _loop_status(state, session, live_jobs, now)
+        if status != "stale":
+            return _refuse("not_stale", "only a stale loop can be restarted (this one is %s)" % status)
+        state["owner_session"] = session
+        state["local_loop"] = None
+        state["pending_nudge"] = None
+        save_state(state_file, state)
+        return {"ok": True, "loop_id": state["loop_id"], "nudge_count": state["nudge_count"], "state_path": str(state_file)}
 
 
 def set_job(state_file, job_id, cron):
-    state = load_state(state_file)
-    state["local_loop"] = {"job_id": job_id, "cron": cron}
-    save_state(state_file, state)
-    return {"ok": True, "job_id": job_id}
+    with _state_lock(state_file):
+        state = load_state(state_file)
+        if state.get("stopped"):
+            return {"ok": False, "reason": "already_stopped"}
+        state["local_loop"] = {"job_id": job_id, "cron": cron}
+        save_state(state_file, state)
+        return {"ok": True, "job_id": job_id}
 
 
 # --- local pass ---------------------------------------------------------------
@@ -1355,6 +1380,18 @@ def _state_lock(state_file):
         handle.close()
 
 
+def _drop_lock(state_file):
+    """Remove the sidecar lock of a stopped loop; call while still holding it.
+
+    A writer that was already waiting acquires the unlinked file, reads the
+    stopped state and returns without saving.
+    """
+    try:
+        os.unlink(str(state_file) + ".lock")
+    except OSError:
+        pass
+
+
 def tick(state_file, now, client):
     """One local pass: read GitHub, decide, act, and persist what happened."""
     with _state_lock(state_file):
@@ -1377,6 +1414,7 @@ def _tick(state_file, now, client):
         out.update({"action": "stop", "reason": "already_stopped", "act": True})
         if job_id:
             out["job_id"] = job_id
+        _drop_lock(state_file)
         return out
     pending = state.get("pending_nudge")
     if pending:
@@ -1482,52 +1520,69 @@ def _tick(state_file, now, client):
         state["last_head_sha"] = head
     _event(state, now, decision["action"], decision["reason"])
     save_state(state_file, state)
+    if decision["action"] == "stop":
+        _drop_lock(state_file)
     out.update(decision)
     return out
 
 
 def record_nudge(state_file, result, ts, now):
-    state = load_state(state_file)
-    pending = state.get("pending_nudge")
-    if not pending:
-        return {"ok": False, "reason": "no_pending_nudge"}
-    reserved = parse_iso(pending.get("reserved_at"))
-    if reserved is None or (now - reserved).total_seconds() >= PENDING_NUDGE_TTL_MIN * 60:
-        return {"ok": False, "reason": "stale_reservation"}
-    if result == "failed":
-        prev = pending.get("prev") or {}
-        state["nudge_count"] = prev.get("nudge_count", 0)
-        state["last_nudge_at"] = prev.get("last_nudge_at")
-        _event(state, now, "nudge_failed", "rolled_back")
-    else:
-        if ts:
-            state["last_slack_ts"] = ts
-        _event(state, now, "nudge_posted", ts or "")
-    state["pending_nudge"] = None
-    save_state(state_file, state)
-    return {"ok": True, "result": result, "nudge_count": state["nudge_count"]}
+    with _state_lock(state_file):
+        state = load_state(state_file)
+        if state.get("stopped"):
+            return {"ok": False, "reason": "already_stopped"}
+        pending = state.get("pending_nudge")
+        if not pending:
+            return {"ok": False, "reason": "no_pending_nudge"}
+        reserved = parse_iso(pending.get("reserved_at"))
+        if reserved is None or (now - reserved).total_seconds() >= PENDING_NUDGE_TTL_MIN * 60:
+            return {"ok": False, "reason": "stale_reservation"}
+        thread_ts = None
+        if result == "failed":
+            prev = pending.get("prev") or {}
+            state["nudge_count"] = prev.get("nudge_count", 0)
+            state["last_nudge_at"] = prev.get("last_nudge_at")
+            _event(state, now, "nudge_failed", "rolled_back")
+        else:
+            if ts:
+                state["last_slack_ts"] = ts
+                thread = state.get("slack_thread")
+                if isinstance(thread, dict) and not thread.get("thread_ts"):
+                    thread["thread_ts"] = ts
+                if isinstance(thread, dict):
+                    thread_ts = thread.get("thread_ts")
+            _event(state, now, "nudge_posted", ts or "")
+        state["pending_nudge"] = None
+        save_state(state_file, state)
+        out = {"ok": True, "result": result, "nudge_count": state["nudge_count"]}
+        if thread_ts:
+            out["thread_ts"] = thread_ts
+        return out
 
 
 def stop(state_file, reason, now, client):
-    state = load_state(state_file)
-    job_id = (state.get("local_loop") or {}).get("job_id")
-    if state.get("stopped"):
-        stopped = state["stopped"]
-        return {
-            "ok": True,
-            "already_stopped": True,
-            "job_id": job_id,
-            "report": _report(state, stopped["reason"], stopped["final_state"]),
-        }
-    pr = state["pr"]
-    try:
-        final = _final_state(client.pr_facts(pr["owner"], pr["repo"], pr["number"], now))
-    except GhError:
-        final = "unknown"
-    report = _stop_in_state(state, reason, final, now, client)
-    _event(state, now, "stop", reason)
-    save_state(state_file, state)
-    return {"ok": True, "job_id": job_id, "report": report}
+    with _state_lock(state_file):
+        state = load_state(state_file)
+        job_id = (state.get("local_loop") or {}).get("job_id")
+        if state.get("stopped"):
+            stopped = state["stopped"]
+            _drop_lock(state_file)
+            return {
+                "ok": True,
+                "already_stopped": True,
+                "job_id": job_id,
+                "report": _report(state, stopped["reason"], stopped["final_state"]),
+            }
+        pr = state["pr"]
+        try:
+            final = _final_state(client.pr_facts(pr["owner"], pr["repo"], pr["number"], now))
+        except GhError:
+            final = "unknown"
+        report = _stop_in_state(state, reason, final, now, client)
+        _event(state, now, "stop", reason)
+        save_state(state_file, state)
+        _drop_lock(state_file)
+        return {"ok": True, "job_id": job_id, "report": report}
 
 
 def status(state_file, now, client, live=True, session=None, live_jobs=None):
@@ -1544,6 +1599,7 @@ def status(state_file, now, client, live=True, session=None, live_jobs=None):
         "nudge_count": state["nudge_count"],
         "cap": state["cap"],
         "last_base_update": state.get("last_base_update"),
+        "last_head_sha": state.get("last_head_sha"),
         "events": state.get("events", []),
         "window": state["window"],
         "lifetime_end": state["lifetime_end"],
@@ -1576,7 +1632,8 @@ def loop_prompt(state_file):
         "quoin pushthrough tick: if %(helper)s does not exist, print "
         '"quoin pushthrough: helper not found (reinstalled?) - run /pushthrough to restart this loop" and stop. '
         "Otherwise run python3 %(helper)s tick --state %(state)s and read its one-line JSON. "
-        'If it has "act": true, read %(doc)s and follow it; otherwise stop here.'
+        'If it has "act": true, read %(doc)s and follow it; otherwise stop here. '
+        'If it has "error", print "quoin pushthrough: " plus that error in one line and stop.'
     ) % {
         "helper": shlex.quote(str(helper)),
         "state": shlex.quote(str(Path(state_file).resolve())),
@@ -1628,6 +1685,7 @@ def _build_parser():
     p.add_argument("--repo")
     p.add_argument("--live-jobs", default="")
     p.add_argument("--replace", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
 
     p = sub.add_parser("restart", parents=[common])
     p.add_argument("--state", required=True)
@@ -1685,12 +1743,12 @@ def _dispatch(args, now):
             args.pr,
             args.mode,
             args.channel,
-            json.loads(args.recipients),
+            _json_arg(args.recipients),
             now,
             _client_for(None, args.repo or args.cwd),
             args.cwd,
             repo_dir=args.repo,
-            slack_thread=json.loads(args.slack_thread) if args.slack_thread else None,
+            slack_thread=_json_arg(args.slack_thread) if args.slack_thread else None,
             self_slack=args.self_slack,
             self_github=args.self_github,
             window=args.window,
@@ -1701,6 +1759,7 @@ def _dispatch(args, now):
             session=args.session,
             live_jobs=live,
             replace=args.replace,
+            dry_run=args.dry_run,
         )
     if cmd == "restart":
         return restart(args.state, args.session, now, [j for j in args.live_jobs.split(",") if j])

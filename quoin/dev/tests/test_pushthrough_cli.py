@@ -496,3 +496,101 @@ def test_tick_holds_a_sidecar_lock_while_it_runs(tmp_path):
 
     tick(path, Probe(facts()))
     assert seen == ["held"]
+
+
+# --- lock scope, lock cleanup, thread adoption --------------------------------
+
+
+def _lock_state(path):
+    fcntl = pytest.importorskip("fcntl")
+    with open(str(path) + ".lock", "a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return "free"
+        except OSError:
+            return "held"
+
+
+def _probing_save(monkeypatch, path, seen):
+    real = pt.save_state
+
+    def probe(target, state):
+        seen.append(_lock_state(path))
+        return real(target, state)
+
+    monkeypatch.setattr(pt, "save_state", probe)
+
+
+def test_every_writer_saves_under_the_lock(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    for name in ("restart", "set_job", "stop", "record_nudge"):
+        path = fk.write_state(tmp_path / (name + ".json"), owner_session="old", last_pass_at=fk.stamp(NOW - dt.timedelta(hours=2)),
+                              pending_nudge={"reserved_at": fk.stamp(NOW)})
+        seen = []
+        _probing_save(monkeypatch, path, seen)
+        if name == "record_nudge":
+            pt.record_nudge(path, "posted", "1.5", minutes(1))
+        elif name == "restart":
+            pt.restart(path, "new", NOW)
+        elif name == "set_job":
+            pt.set_job(path, "job-1", "x")
+        else:
+            pt.stop(path, "stopped_by_user", NOW, fk.FakeClient())
+        assert seen == ["held"], name
+        monkeypatch.undo()
+
+
+def test_lock_file_goes_away_when_the_loop_stops(tmp_path):
+    stopped = {"at": fk.stamp(NOW), "reason": "cap", "final_state": "open"}
+    path = make(tmp_path)
+    tick(path, fk.FakeClient(facts()))
+    assert Path(str(path) + ".lock").exists()
+    expired = fk.write_state(tmp_path / "e.json", lifetime_end=fk.stamp(NOW - dt.timedelta(hours=1)))
+    assert tick(expired, fk.FakeClient())["action"] == "stop"
+    assert not Path(str(expired) + ".lock").exists()
+    already = fk.write_state(tmp_path / "a.json", stopped=stopped)
+    assert tick(already, fk.FakeClient())["reason"] == "already_stopped"
+    assert not Path(str(already) + ".lock").exists()
+    manual = fk.write_state(tmp_path / "m.json")
+    assert pt.stop(manual, "stopped_by_user", NOW, fk.FakeClient())["ok"]
+    assert not Path(str(manual) + ".lock").exists()
+    again = pt.stop(manual, "stopped_by_user", NOW, fk.FakeClient())
+    assert again["already_stopped"] and not Path(str(manual) + ".lock").exists()
+
+
+def test_set_job_and_record_nudge_do_not_save_a_stopped_loop(tmp_path, monkeypatch):
+    stopped = {"at": fk.stamp(NOW), "reason": "cap", "final_state": "open"}
+    path = make(tmp_path, stopped=stopped, local_loop=None, pending_nudge={"reserved_at": fk.stamp(NOW)})
+    monkeypatch.setattr(pt, "save_state", lambda *a, **k: pytest.fail("saved a stopped loop"))
+    assert pt.set_job(path, "job-1", "x") == {"ok": False, "reason": "already_stopped"}
+    assert pt.record_nudge(path, "posted", "1.1", NOW)["reason"] == "already_stopped"
+
+
+def test_record_nudge_adopts_the_first_thread_ts_only_when_empty(tmp_path):
+    open_thread = {"channel_id": "C1", "thread_ts": None, "permalink": None}
+    path = make(tmp_path, slack_thread=open_thread)
+    tick(path, fk.FakeClient())
+    out = pt.record_nudge(path, "posted", "1700.9", minutes(1))
+    assert out["thread_ts"] == "1700.9"
+    assert load(path)["slack_thread"]["thread_ts"] == "1700.9"
+    (tmp_path / "k").mkdir()
+    kept = fk.write_state(tmp_path / "k" / "s.json")
+    tick(kept, fk.FakeClient())
+    out = pt.record_nudge(kept, "posted", "1700.9", minutes(1))
+    assert out["thread_ts"] == load(kept)["slack_thread"]["thread_ts"] != "1700.9"
+    (tmp_path / "f").mkdir()
+    failed = fk.write_state(tmp_path / "f" / "s.json", slack_thread=open_thread)
+    tick(failed, fk.FakeClient())
+    out = pt.record_nudge(failed, "failed", "1700.9", minutes(1))
+    assert "thread_ts" not in out and load(failed)["slack_thread"]["thread_ts"] is None
+
+
+def test_loop_prompt_tells_the_run_to_print_an_error_line(tmp_path):
+    prompt = pt.loop_prompt(tmp_path / "s.json")
+    assert 'If it has "error", print "quoin pushthrough: " plus that error in one line and stop.' in prompt
+    assert "${" not in prompt
+
+
+def test_status_returns_the_last_head_sha(tmp_path):
+    path = make(tmp_path, last_head_sha="abc123")
+    assert pt.status(path, NOW, fk.FakeClient(), live=False)["last_head_sha"] == "abc123"
