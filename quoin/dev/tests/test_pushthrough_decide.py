@@ -229,3 +229,23 @@ def test_ci_none_drops_the_checks_clause():
     assert pt.classify_change(other, "main", last, 2, none) == "new commits pushed"
     for case in (pt.classify_change(COMMITS, "main", last, 2, ci()), pt.classify_change(other, "main", last, 2, none)):
         assert "CI green" not in case
+
+
+def test_slack_text_escapes_control_sequences_in_title_and_names():
+    pr = dict(PR, title="<!channel> see <https://x|docs> & more")
+    text = pt.nudge_text(pr, [{"display": "<!here>"}], "c", 1, "slack")
+    assert "<!channel>" not in text and "<https://x|docs>" not in text and "<!here>" not in text
+    assert "&lt;!channel&gt; see &lt;https://x|docs&gt; &amp; more" in text and "@&lt;!here&gt;" in text
+    assert pt.nudge_text(pr, ANN, "c", 1, "github").count("<!channel>") == 1
+
+
+def test_escaped_title_truncation_never_cuts_an_entity():
+    pr = dict(PR, title="<" * 200)
+    for k in range(1, 12):
+        text = pt.nudge_text(pr, ANN, "no changes, still waiting", k, "slack")
+        assert len(text) <= pt.NUDGE_MAX_CHARS and "&l…" not in text and "&…" not in text and "&lt…" not in text
+
+
+def test_a_malformed_slack_id_is_not_rendered_as_a_mention():
+    text = pt.nudge_text(PR, [{"display": "Eve", "slack_id": "!channel"}], "c", 1, "slack")
+    assert "<@" not in text and "@Eve" in text

@@ -365,3 +365,110 @@ def test_set_job_records_the_loop(tmp_path):
     path = fk.write_state(tmp_path / "s.json", local_loop=None)
     pt.set_job(path, "job-9", "*/10 * * * *")
     assert pt.load_state(path)["local_loop"] == {"job_id": "job-9", "cron": "*/10 * * * *"}
+
+
+# --- discovery failures, liveness inputs, init guards, state hardening ----------
+
+
+def failing_gh():
+    runner = fk.FakeRunner()
+    runner.add(["gh", "repo", "view"], 1, "", "gh: To get started with GitHub CLI, please run: gh auth login")
+    return pt.GhClient(runner, None)
+
+
+def test_find_reports_a_failing_repo_lookup_as_no_pr(proj):
+    out = pt.find(str(proj), str(proj), None, None, [], NOW, failing_gh())
+    assert out["pr"] is None and out["reason"] == "no PR found" and "gh auth login" in out["gh_error"]
+    assert out["loop"] == {"status": "none"} and out["state_path"] is None
+    assert not (proj / ".workflow_artifacts" / ".pushthrough").exists()
+
+
+def test_find_with_a_bare_number_and_a_failing_lookup_returns_data(proj):
+    out = pt.find(str(proj), str(proj), "7", None, [], NOW, failing_gh())
+    assert out["pr"] is None and "gh repo view failed" in out["gh_error"]
+
+
+def test_init_refuses_no_pr_with_the_gh_error(proj):
+    out = do_init(proj, failing_gh(), pr_ref=None)
+    assert out["ok"] is False and out["refusal"] == "no_pr" and "gh auth login" in out["gh_error"]
+
+
+def test_status_and_restart_honour_session_and_live_jobs(tmp_path):
+    path = make_state(tmp_path, owner_session="other", last_pass_at=fk.stamp(NOW - dt.timedelta(hours=5)))
+    assert pt.status(path, NOW, fk.FakeClient(), live=False)["loop_status"] == "stale"
+    assert pt.status(path, NOW, fk.FakeClient(), live=False, live_jobs=["job-1"])["loop_status"] == "live"
+    fresh = make_state(tmp_path / "f", owner_session="s1")
+    assert pt.status(fresh, NOW, fk.FakeClient(), live=False, session="s1")["loop_status"] == "live"
+    assert pt.restart(path, "new", NOW, live_jobs=["job-1"])["refusal"] == "not_stale"
+    assert pt.restart(path, "new", NOW, live_jobs=[])["ok"] is True
+
+
+def make_state(tmp_path, **overrides):
+    return fk.write_state(tmp_path / "s.json", **overrides)
+
+
+def test_github_channel_needs_someone_to_request(proj):
+    out = do_init(proj, channel="github", slack_thread=None, recipients=[{"display": "Ann", "slack_id": "U1"}])
+    assert out["ok"] is False and out["refusal"] == "bad_option" and "github_login" in out["message"]
+    ok = do_init(proj, channel="github", slack_thread=None, recipients=[{"display": "Core", "github_team": "core"}])
+    assert ok["ok"] is True
+
+
+def test_github_channel_needs_a_known_login(proj):
+    class NoLogin(fk.FakeClient):
+        def viewer_login(self):
+            raise pt.GhError("signed out")
+
+    out = do_init(proj, NoLogin(), channel="github", slack_thread=None, self_github=None,
+                  recipients=[{"display": "Ann", "github_login": "ann"}])
+    assert out["ok"] is False and out["refusal"] == "bad_option" and "login" in out["message"]
+    assert do_init(proj, NoLogin(), self_github=None)["ok"] is True  # Slack does not need it
+
+
+def test_init_validates_slack_ids(proj):
+    out = do_init(proj, recipients=[{"display": "Eve", "slack_id": "<!channel>"}])
+    assert out["ok"] is False and out["refusal"] == "bad_option" and "Slack id" in out["message"]
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["https://github.com/../r/pull/7", "o/../r#7", "./r#7", "o/r%2e#7", "o/r?x#7", "https://github.com/o/%2e%2e/pull/7"],
+)
+def test_parse_pr_ref_rejects_odd_owner_and_repo(ref):
+    with pytest.raises(ValueError):
+        pt.parse_pr_ref(ref)
+    with pytest.raises(ValueError):
+        pt.parse_pr_ref("7", "o/..")
+
+
+def test_load_state_rejects_fields_that_could_redirect_writes(tmp_path):
+    def attempt(**overrides):
+        path = fk.write_state(tmp_path / "s.json", **overrides)
+        return pt.load_state(path)
+
+    assert attempt(marker_comment_id=41)["marker_comment_id"] == 41
+    bad_pr = dict(fk.state_dict()["pr"], owner="../x")
+    for overrides in ({"marker_comment_id": "41/../x"}, {"marker_comment_id": True}, {"pr": bad_pr},
+                      {"pr": dict(fk.state_dict()["pr"], number="7")}, {"repo_dir": 5}):
+        with pytest.raises(pt.StateError):
+            attempt(**overrides)
+
+
+def test_save_uses_a_private_temp_and_syncs_before_replacing(tmp_path, monkeypatch):
+    path = tmp_path / "pushthrough.json"
+    stale = tmp_path / "pushthrough.json.tmp"
+    stale.write_text("another writer", encoding="utf-8")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(pt.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    pt.save_state(path, fk.state_dict())
+    assert synced and stale.read_text(encoding="utf-8") == "another writer"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["pushthrough.json", "pushthrough.json.tmp"]
+
+
+def test_a_failed_save_removes_its_temp_file(tmp_path, monkeypatch):
+    path = tmp_path / "pushthrough.json"
+    monkeypatch.setattr(pt.os, "replace", lambda *_a: (_ for _ in ()).throw(OSError("full")))
+    with pytest.raises(OSError):
+        pt.save_state(path, fk.state_dict())
+    assert list(tmp_path.iterdir()) == []

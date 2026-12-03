@@ -149,3 +149,16 @@ REAL_NONE = "No required checks reported on the 'feat/x' branch"
 )
 def test_parse_required_checks(rc, out, err, expected):
     assert pt.parse_required_checks(rc, out, err) == expected
+
+
+@pytest.mark.parametrize(
+    "rc, out, err, expected",
+    [
+        (1, '[{"name":"build","state":"FAILURE","bucket":"fail"}]', "", ["build"]),
+        (1, "", "no checks reported on the 'feat/x' branch", []),
+        (0, "", "no checks reported on the 'feat/x' branch", None),
+        (1, "[]", "", []),
+    ],
+)
+def test_parse_required_checks_reads_json_whatever_the_exit_code(rc, out, err, expected):
+    assert pt.parse_required_checks(rc, out, err) == expected

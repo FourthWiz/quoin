@@ -146,8 +146,8 @@ class FakeRunner:
     def add_seq(self, prefix, answers):
         self.routes.append((list(prefix), list(answers)))
 
-    def __call__(self, args, input_text=None, cwd=None):
-        self.calls.append({"argv": list(args), "stdin": input_text, "cwd": cwd})
+    def __call__(self, args, input_text=None, cwd=None, timeout=None):
+        self.calls.append({"argv": list(args), "stdin": input_text, "cwd": cwd, "timeout": timeout})
         for prefix, answers in self.routes:
             head = list(args[: len(prefix)])
             if len(head) == len(prefix) and head[:-1] == prefix[:-1] and head[-1].startswith(prefix[-1]):
@@ -171,6 +171,7 @@ class FakeClient:
         self.comment_id = 555
         self.existing_comment = None
         self.bodies = []
+        self.pending = None
 
     def _name(self, name, *args):
         self.log.append((name,) + args)
@@ -199,6 +200,7 @@ class FakeClient:
 
     def rerequest(self, owner, repo, number, users, teams, pending_users=None, pending_teams=None):
         self._name("rerequest", tuple(users), tuple(teams))
+        self.pending = (pending_users, pending_teams)
         if self.rerequest_error:
             raise self.rerequest_error
         return {"removed": {"users": list(users), "teams": list(teams)}}

@@ -23,6 +23,23 @@ Subcommands (one compact JSON object on stdout per call, except ``loop-prompt``)
 Exit codes: 0 success (refusals are data), 1 unexpected error, 2 bad arguments
 or unreadable JSON input.
 
+JSON shapes the skill reads, beyond the plain results:
+
+- ``find`` with no PR: ``{"pr": null, "reason": "no PR found", "loop": {"status":
+  "none"}, "state_path": null}``, plus ``"gh_error": "<message>"`` when the lookup
+  failed (gh signed out, offline, no GitHub remote); ``init`` then refuses
+  ``no_pr`` with the same ``gh_error``. A failed command prints
+  ``{"error": "<message>"}`` and exits 1.
+- ``status`` and ``restart`` take ``--session`` / ``--live-jobs`` like ``find``,
+  so a loop alive in another session is not reported stale.
+- ``tick`` nudge payload: ``{"channel", "k", "change", "done"}``. Slack carries
+  ``"done": false`` and adds ``text``, ``recipients`` and ``thread`` for the skill
+  to post; GitHub carries ``"done": true`` because the review request was already
+  re-sent. Nudge ``text`` is data: ``&``, ``<`` and ``>`` in titles and names are
+  escaped and ``slack_id`` values are validated at ``init``.
+- ``init`` refuses ``bad_option`` for the GitHub channel without a known login or
+  without any recipient that has ``github_login`` / ``github_team``.
+
 Facts (``FACTS_SCHEMA``) are the only input ``decide`` reads, so a caller that
 has no state file (a one-off scheduled run) can supply them from any source:
 either a reduced ``ci`` block or the raw ``checks`` rollup plus ``required``.
@@ -39,6 +56,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -65,6 +83,9 @@ EVENTS_KEPT = 20
 NUDGE_MAX_CHARS = 280
 UPDATE_GUARD_MIN = 5
 GH_TIMEOUT_S = 30
+GH_LIST_TIMEOUT_S = 120
+_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SLACK_ID_RE = re.compile(r"^[UW][A-Z0-9]+$")
 
 FACTS_SCHEMA = {
     "schema": "int",
@@ -87,6 +108,7 @@ FACTS_SCHEMA = {
     "behind_by": "int | null (null: the compare call failed)",
     "ci": "reduce_ci output",
     "commits": "[{sha, headline, committed_at}]",
+    "review_requests": "{users: [login], teams: [bare slug]} | absent (callers without it re-read)",
     "stop_marker": "bool",
     "gh_error": "str | null (set only when pr is absent)",
     "partial_error": "[str]",
@@ -323,18 +345,18 @@ def reduce_ci(rollup, required, grace_from, now):
 def parse_required_checks(rc, stdout, stderr):
     """Names from ``gh pr checks --required --json``; ``[]`` when none are required.
 
-    Exit 8 means checks are pending, not a failure. Anything unparseable
+    Any stdout that is a JSON list is read whatever the exit code (gh exits 8
+    while checks are pending and may exit 1 with the list when one failed).
+    "No checks reported" means none are required. Anything else unparseable
     returns None so the caller treats every check as required.
     """
-    if rc in (0, 8):
-        try:
-            data = json.loads(stdout)
-        except (ValueError, TypeError):
-            return None
-        if not isinstance(data, list):
-            return None
+    try:
+        data = json.loads(stdout)
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, list):
         return [row.get("name", "") for row in data if isinstance(row, dict)]
-    if "no required checks reported" in (stderr or "").lower():
+    if rc not in (0, 8) and re.search(r"no (required )?checks reported", (stderr or "").lower()):
         return []
     return None
 
@@ -344,6 +366,11 @@ def parse_required_checks(rc, stdout, stderr):
 
 def _one_line(text):
     return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def _slack_escape(text):
+    """Neutralise Slack control sequences so titles and names stay plain text."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def classify_change(commits, base_ref, last_nudge_at, k, ci):
@@ -370,17 +397,20 @@ def nudge_text(settings_pr, recipients, change, k, channel):
     mentions = []
     if channel == "slack":
         for person in recipients or []:
-            if person.get("slack_id"):
+            if _SLACK_ID_RE.match(str(person.get("slack_id") or "")):
                 mentions.append("<@%s>" % person["slack_id"])
             elif person.get("display"):
-                mentions.append("@" + _one_line(person["display"]))
+                mentions.append("@" + _slack_escape(_one_line(person["display"])))
     head = (" ".join(mentions) + " ") if mentions else ""
     where = "%s/%s#%s %s" % (settings_pr["owner"], settings_pr["repo"], settings_pr["number"], settings_pr["url"])
     tail = "%s): %s. Waiting for your review. (reminder %d)" % (where, _one_line(change), k)
     title = _one_line(settings_pr.get("title", ""))
+    if channel == "slack":
+        title = _slack_escape(title)
     room = NUDGE_MAX_CHARS - len(head) - len("Reminder:  (") - len(tail)
     if len(title) > room:
-        title = (title[: max(room - 1, 0)].rstrip() + "…") if room > 0 else ""
+        cut = re.sub(r"&[a-z]*$", "", title[: max(room - 1, 0)]).rstrip()
+        title = (cut + "…") if room > 0 else ""
     return "%sReminder: %s (%s" % (head, title, tail)
 
 
@@ -552,7 +582,7 @@ class RerequestError(GhError):
         self.removed_teams = list(removed_teams)
 
 
-def subprocess_runner(args, input_text=None, cwd=None):
+def subprocess_runner(args, input_text=None, cwd=None, timeout=None):
     """Run a command, never raising: failures come back as a return code."""
     try:
         done = subprocess.run(
@@ -560,7 +590,7 @@ def subprocess_runner(args, input_text=None, cwd=None):
             input=input_text,
             capture_output=True,
             text=True,
-            timeout=GH_TIMEOUT_S,
+            timeout=timeout or GH_TIMEOUT_S,
             cwd=cwd,
         )
     except OSError as exc:
@@ -589,7 +619,13 @@ def marker_body(loop_id, k, cap, last_at, change):
     )
 
 
+def _marker_safe(text):
+    """One line without angle brackets or comment delimiters."""
+    return re.sub(r"-{2,}", "-", re.sub(r"[<>]", "", _one_line(text)))
+
+
 def stop_note_body(loop_id, reason, final_state):
+    reason, final_state = _marker_safe(reason), _marker_safe(final_state)
     return "quoin-pushthrough stopped: %s (%s)\n\n<!-- quoin-pushthrough:stopped loop=%s -->\n<!-- quoin-pushthrough:state loop=%s stopped=1 -->" % (
         reason,
         final_state,
@@ -598,15 +634,39 @@ def stop_note_body(loop_id, reason, final_state):
     )
 
 
-def parse_state_marker(body):
-    match = re.search(r"<!-- quoin-pushthrough:state loop=(\S+) count=(\d+) last=(\S+) -->", body or "")
+def _authored_body(comment, login):
+    """Body of a comment written by ``login``; anything else is not ours to trust."""
+    if not login or not isinstance(comment, dict) or (comment.get("user") or {}).get("login") != login:
+        return ""
+    return comment.get("body") or ""
+
+
+def parse_state_marker(comment, login):
+    match = re.search(r"<!-- quoin-pushthrough:state loop=(\S+) count=(\d+) last=(\S+) -->", _authored_body(comment, login))
     if not match:
         return None
     return {"loop_id": match.group(1), "count": int(match.group(2)), "last": match.group(3)}
 
 
-def has_stop_marker(body, loop_id):
-    return ("<!-- quoin-pushthrough:stopped loop=%s -->" % loop_id) in (body or "")
+def has_stop_marker(comment, loop_id, login):
+    return ("<!-- quoin-pushthrough:stopped loop=%s -->" % loop_id) in _authored_body(comment, login)
+
+
+def _team_slug(name):
+    """Bare team slug: gh lists teams as ``org/slug``, the REST calls take ``slug``."""
+    return str(name).split("/", 1)[-1]
+
+
+def _split_requests(entries):
+    users, teams = [], []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("login"):
+            users.append(entry["login"])
+        elif entry.get("slug"):
+            teams.append(_team_slug(entry["slug"]))
+    return {"users": users, "teams": teams}
 
 
 class GhClient:
@@ -616,8 +676,9 @@ class GhClient:
         self.runner = runner
         self.repo_dir = repo_dir
 
-    def _run(self, args, input_text=None):
-        return self.runner(["gh"] + list(args), input_text=input_text, cwd=self.repo_dir)
+    def _run(self, args, input_text=None, timeout=None):
+        extra = {"timeout": timeout} if timeout else {}
+        return self.runner(["gh"] + list(args), input_text=input_text, cwd=self.repo_dir, **extra)
 
     def _json(self, args, what):
         rc, out, err = self._run(args)
@@ -636,7 +697,10 @@ class GhClient:
 
     def repo_nwo(self):
         data = self._json(["repo", "view", "--json", "nameWithOwner"], "gh repo view")
-        return data["nameWithOwner"]
+        try:
+            return data["nameWithOwner"]
+        except (KeyError, TypeError):
+            raise GhError("gh repo view returned no repository name")
 
     def pr_url_for_branch(self, branch):
         nwo = self.repo_nwo()
@@ -655,7 +719,7 @@ class GhClient:
     def pr_facts(self, owner, repo, number, now, last_base_update_at=None):
         fields = (
             "state,isDraft,reviewDecision,mergeStateStatus,mergeable,headRefOid,headRefName,"
-            "baseRefName,title,url,number,commits,statusCheckRollup"
+            "baseRefName,title,url,number,commits,statusCheckRollup,reviewRequests"
         )
         data = self._json(["pr", "view", self.pr_url(owner, repo, number), "--json", fields], "gh pr view")
         commits = [
@@ -684,12 +748,16 @@ class GhClient:
                 behind = None
         if behind is None:
             partial.append("compare unavailable: %s" % (_first_line(err) or "unreadable answer"))
-        rc, out, err = self._run(
-            ["pr", "checks", str(number), "--repo", "%s/%s" % (owner, repo), "--required", "--json", "name,state,bucket"]
-        )
-        required = parse_required_checks(rc, out, err)
-        if required is None:
-            partial.append("required checks unavailable")
+        if rc == 124:
+            required = None
+            partial.append("required checks skipped after a gh timeout")
+        else:
+            rc, out, err = self._run(
+                ["pr", "checks", str(number), "--repo", "%s/%s" % (owner, repo), "--required", "--json", "name,state,bucket"]
+            )
+            required = parse_required_checks(rc, out, err)
+            if required is None:
+                partial.append("required checks unavailable")
         grace = [m for m in (pushed, parse_iso(last_base_update_at)) if m is not None]
         ci = reduce_ci(data.get("statusCheckRollup") or [], required, max(grace) if grace else None, now)
         return {
@@ -713,6 +781,7 @@ class GhClient:
             "behind_by": behind,
             "ci": ci,
             "commits": commits,
+            "review_requests": _split_requests(data.get("reviewRequests")),
             "stop_marker": False,
             "gh_error": None,
             "partial_error": partial,
@@ -737,13 +806,8 @@ class GhClient:
 
     def pending_reviewers(self, owner, repo, number):
         data = self._json(["pr", "view", self.pr_url(owner, repo, number), "--json", "reviewRequests"], "gh pr view")
-        users, teams = [], []
-        for entry in data.get("reviewRequests") or []:
-            if entry.get("login"):
-                users.append(entry["login"])
-            elif entry.get("slug"):
-                teams.append(entry["slug"])
-        return users, teams
+        found = _split_requests(data.get("reviewRequests"))
+        return found["users"], found["teams"]
 
     def _reviewers_call(self, method, owner, repo, number, users, teams):
         body = json.dumps({"reviewers": list(users), "team_reviewers": list(teams)})
@@ -756,6 +820,8 @@ class GhClient:
         """Remove then re-add each chosen reviewer so GitHub notifies them again."""
         if pending_users is None or pending_teams is None:
             pending_users, pending_teams = self.pending_reviewers(owner, repo, number)
+        teams = [_team_slug(t) for t in teams]
+        pending_teams = [_team_slug(t) for t in pending_teams]
         drop_users = [u for u in users if u in pending_users]
         drop_teams = [t for t in teams if t in pending_teams]
         if drop_users or drop_teams:
@@ -775,7 +841,8 @@ class GhClient:
 
     def find_marker_comment(self, owner, repo, number, loop_id, login):
         rc, out, err = self._run(
-            ["api", "--paginate", "repos/%s/%s/issues/%s/comments" % (owner, repo, number), "--jq", ".[]"]
+            ["api", "--paginate", "repos/%s/%s/issues/%s/comments" % (owner, repo, number), "--jq", ".[]"],
+            timeout=GH_LIST_TIMEOUT_S,
         )
         if rc != 0:
             raise GhError("listing comments failed: %s" % (_first_line(err) or "exit %d" % rc))
@@ -825,30 +892,67 @@ def load_state(path):
         raise StateError("cannot read state %s: %s" % (path, exc))
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise StateError("state %s has an unsupported schema" % (path,))
+    _check_state_fields(path, data)
     return data
+
+
+def _check_state_fields(path, data):
+    """Reject fields that would redirect writes if the file was edited by hand."""
+    pr = data.get("pr")
+    marker = data.get("marker_comment_id")
+    repo_dir = data.get("repo_dir")
+    try:
+        if not isinstance(pr, dict):
+            raise ValueError("pr is missing")
+        _check_nwo(pr.get("owner"), pr.get("repo"))
+        if not isinstance(pr.get("number"), int) or isinstance(pr.get("number"), bool):
+            raise ValueError("pr number is not an integer")
+        if marker is not None and (not isinstance(marker, int) or isinstance(marker, bool)):
+            raise ValueError("marker_comment_id is not an integer")
+        if repo_dir is not None and not isinstance(repo_dir, str):
+            raise ValueError("repo_dir is not a string")
+    except ValueError as exc:
+        raise StateError("state %s is invalid: %s" % (path, exc))
 
 
 def save_state(path, state):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _check_nwo(owner, repo):
+    for part in (owner, repo):
+        if not isinstance(part, str) or not _NAME_RE.match(part) or part in (".", ".."):
+            raise ValueError("invalid owner or repository name %r" % (part,))
+    return owner, repo
 
 
 def parse_pr_ref(ref, default_repo=None):
     ref = (ref or "").strip()
     url = re.match(r"^https://github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)", ref)
     if url:
-        return url.group(1), url.group(2), int(url.group(3))
+        return _check_nwo(url.group(1), url.group(2)) + (int(url.group(3)),)
     short = re.match(r"^([^/\s#]+)/([^/\s#]+)#(\d+)$", ref)
     if short:
-        return short.group(1), short.group(2), int(short.group(3))
+        return _check_nwo(short.group(1), short.group(2)) + (int(short.group(3)),)
     bare = re.match(r"^#?(\d+)$", ref)
     if bare:
         if not default_repo or "/" not in default_repo:
             raise ValueError("a bare PR number needs the repository; pass OWNER/REPO#N")
-        owner, repo = default_repo.split("/", 1)
+        owner, repo = _check_nwo(*default_repo.split("/", 1))
         return owner, repo, int(bare.group(1))
     raise ValueError("cannot read PR reference %r" % (ref,))
 
@@ -894,17 +998,21 @@ def find(cwd, repo_dir, pr_ref, session, live_jobs, now, client):
     branch = task_record.task_branch(repo)
     task = task_record.task_for_branch(str(cwd), branch) if branch else None
     owner = name = number = None
-    if pr_ref:
-        default = client.repo_nwo() if re.match(r"^#?\d+$", pr_ref.strip()) else None
-        owner, name, number = parse_pr_ref(pr_ref, default)
-    else:
-        url = None
-        if task and repo is not None:
-            url = (task.get("prs") or {}).get(repo.name)
-        if not url and branch:
-            url = client.pr_url_for_branch(branch)
-        if url:
-            owner, name, number = parse_pr_ref(url)
+    gh_error = None
+    try:
+        if pr_ref:
+            default = client.repo_nwo() if re.match(r"^#?\d+$", pr_ref.strip()) else None
+            owner, name, number = parse_pr_ref(pr_ref, default)
+        else:
+            url = None
+            if task and repo is not None:
+                url = (task.get("prs") or {}).get(repo.name)
+            if not url and branch:
+                url = client.pr_url_for_branch(branch)
+            if url:
+                owner, name, number = parse_pr_ref(url)
+    except GhError as exc:
+        gh_error = str(exc)
     out = {
         "branch": branch,
         "repo": str(repo) if repo else None,
@@ -912,6 +1020,8 @@ def find(cwd, repo_dir, pr_ref, session, live_jobs, now, client):
     }
     if number is None:
         out.update({"pr": None, "reason": "no PR found", "loop": {"status": "none"}, "state_path": None})
+        if gh_error:
+            out["gh_error"] = gh_error
         return out
     task_dir = str(Path(task["brief"]).parent) if task else None
     candidates = []
@@ -984,7 +1094,9 @@ def init(
     win.update({"tz": zone["tz"], "utc_offset_min": zone["utc_offset_min"]})
     found = find(cwd, repo_dir, pr_ref, session, live_jobs, now, client)
     if not found.get("pr"):
-        return _refuse("no_pr", "no pull request found for this checkout")
+        extra = {"gh_error": found["gh_error"]} if found.get("gh_error") else {}
+        message = "no pull request found for this checkout"
+        return _refuse("no_pr", message + (": " + found["gh_error"] if extra else ""), **extra)
     status = found["loop"]["status"]
     if status == "live":
         return _refuse("active_loop", "a live loop already exists for this PR", state_path=found["state_path"])
@@ -1012,6 +1124,11 @@ def init(
             login = client.viewer_login()
         except GhError:
             login = None
+    for person in recipients or []:
+        if person.get("slack_id") and not _SLACK_ID_RE.match(str(person["slack_id"])):
+            return _refuse("bad_option", "invalid Slack id %r" % (person["slack_id"],))
+    if channel == "github" and not login:
+        return _refuse("bad_option", "the GitHub channel needs your GitHub login; pass --self-github or sign in with gh")
     kept = []
     for person in recipients or []:
         if self_slack and person.get("slack_id") == self_slack:
@@ -1021,6 +1138,8 @@ def init(
         kept.append(person)
     if not kept:
         return _refuse("bad_option", "no recipients left after removing yourself")
+    if channel == "github" and not any(p.get("github_login") or p.get("github_team") for p in kept):
+        return _refuse("bad_option", "no recipient has a github_login or github_team to request a review from")
     art = task_record.artifacts_dir(cwd)
     task_dir = str(Path(found["task"]["brief"]).parent) if found["task"] else None
     path = state_path(art, task_dir, pr["owner"], pr["repo"], pr["number"])
@@ -1085,10 +1204,15 @@ def init(
     }
 
 
-def restart(state_file, session, now):
-    """Adopt a stale loop in this session, keeping its counts and settings."""
+def restart(state_file, session, now, live_jobs=None):
+    """Adopt a stale loop in this session, keeping its counts and settings.
+
+    ``live_jobs`` are the scheduled jobs known to be alive; a loop whose job is
+    among them is not stale. Callers that cannot list jobs should run ``find``
+    first and restart only what it calls stale.
+    """
     state = load_state(state_file)
-    status = _loop_status(state, session, [], now)
+    status = _loop_status(state, session, live_jobs, now)
     if status != "stale":
         return _refuse("not_stale", "only a stale loop can be restarted (this one is %s)" % status)
     state["owner_session"] = session
@@ -1266,14 +1390,17 @@ def tick(state_file, now, client):
                 "channel": "slack",
                 "k": k,
                 "change": change,
+                "done": False,
                 "text": nudge_text(info, state["recipients"], change, k, "slack"),
                 "recipients": state["recipients"],
                 "thread": state.get("slack_thread"),
             }
         else:
             users, teams = _github_targets(state["recipients"])
+            requests = facts.get("review_requests")
+            known = {"pending_users": requests["users"], "pending_teams": requests["teams"]} if requests else {}
             try:
-                client.rerequest(pr["owner"], pr["repo"], pr["number"], users, teams)
+                client.rerequest(pr["owner"], pr["repo"], pr["number"], users, teams, **known)
             except RerequestError as exc:
                 dropped = ", ".join(exc.removed_users + exc.removed_teams)
                 decision = _result("stop", "rerequest_failed", dropped)
@@ -1285,6 +1412,7 @@ def tick(state_file, now, client):
                 state["last_nudge_at"] = iso(now)
                 state["last_change"] = change
                 _event(state, now, "nudged", change)
+                decision["nudge"] = {"channel": "github", "k": k, "change": change, "done": True}
                 try:
                     _refresh_marker(state, client, change)
                 except GhError:
@@ -1348,14 +1476,14 @@ def stop(state_file, reason, now, client):
     return {"ok": True, "job_id": job_id, "report": report}
 
 
-def status(state_file, now, client, live=True):
+def status(state_file, now, client, live=True, session=None, live_jobs=None):
     state = load_state(state_file)
     out = {
         "loop_id": state["loop_id"],
         "pr": state["pr"],
         "mode": state["mode"],
         "channel": state["channel"],
-        "loop_status": "stopped" if state.get("stopped") else _loop_status(state, None, [], now),
+        "loop_status": _loop_status(state, session, live_jobs, now),
         "stopped": state.get("stopped"),
         "last_pass_at": state.get("last_pass_at"),
         "last_nudge_at": state.get("last_nudge_at"),
@@ -1450,6 +1578,7 @@ def _build_parser():
     p = sub.add_parser("restart", parents=[common])
     p.add_argument("--state", required=True)
     p.add_argument("--session", required=True)
+    p.add_argument("--live-jobs", default="")
 
     p = sub.add_parser("set-job", parents=[common])
     p.add_argument("--state", required=True)
@@ -1470,6 +1599,8 @@ def _build_parser():
     p = sub.add_parser("status", parents=[common])
     p.add_argument("--state", required=True)
     p.add_argument("--no-live", action="store_true")
+    p.add_argument("--session")
+    p.add_argument("--live-jobs", default="")
 
     p = sub.add_parser("stop", parents=[common])
     p.add_argument("--state", required=True)
@@ -1518,7 +1649,7 @@ def _dispatch(args, now):
             replace=args.replace,
         )
     if cmd == "restart":
-        return restart(args.state, args.session, now)
+        return restart(args.state, args.session, now, [j for j in args.live_jobs.split(",") if j])
     if cmd == "set-job":
         return set_job(args.state, args.job_id, args.cron)
     if cmd == "tick":
@@ -1530,7 +1661,8 @@ def _dispatch(args, now):
         moment = now if args.now else (parse_iso(payload.get("now")) or now)
         return decide(payload["facts"], payload.get("settings") or {}, payload.get("history") or {}, moment)
     if cmd == "status":
-        return status(args.state, now, _client_for(args.state), live=not args.no_live)
+        live = [j for j in args.live_jobs.split(",") if j]
+        return status(args.state, now, _client_for(args.state), live=not args.no_live, session=args.session, live_jobs=live)
     if cmd == "stop":
         return stop(args.state, args.reason, now, _client_for(args.state))
     raise ValueError("unknown command %s" % cmd)
@@ -1556,7 +1688,7 @@ def main(argv=None):
         print("pushthrough: %s" % exc, file=sys.stderr)
         _emit({"error": str(exc)})
         return 1
-    except StateError as exc:
+    except (StateError, GhError) as exc:
         print("pushthrough: %s" % exc, file=sys.stderr)
         _emit({"error": str(exc)})
         return 1

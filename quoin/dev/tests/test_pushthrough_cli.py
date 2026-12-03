@@ -411,3 +411,58 @@ def test_set_job_and_record_nudge_through_the_cli(tmp_path):
     assert json.loads(done.stdout)["job_id"] == "job-3"
     done = cli("record-nudge", "--state", str(path), "--result", "posted")
     assert json.loads(done.stdout) == {"ok": False, "reason": "no_pending_nudge"}
+
+
+# --- review fixes: tick payloads, error contract ------------------------------
+
+
+def test_github_nudge_payload_marks_the_request_as_done(tmp_path):
+    path = gh_state(tmp_path)
+    out = tick(path, fk.FakeClient())
+    assert out["nudge"] == {"channel": "github", "k": 1, "change": "first reminder", "done": True}
+
+
+def test_slack_nudge_payload_is_not_done(tmp_path):
+    out = tick(make(tmp_path), fk.FakeClient())
+    assert out["nudge"]["done"] is False and out["nudge"]["channel"] == "slack" and out["nudge"]["text"]
+
+
+def test_github_nudge_reuses_the_pending_reviewers_from_the_facts(tmp_path):
+    path = gh_state(tmp_path)
+    client = fk.FakeClient(facts(review_requests={"users": ["ann"], "teams": []}))
+    tick(path, client)
+    assert client.pending == (["ann"], [])
+    plain = fk.FakeClient()
+    tick(gh_state(tmp_path / "p"), plain)
+    assert plain.pending == (None, None)
+
+
+def test_main_turns_a_gh_error_into_the_json_error_object(monkeypatch, capsys):
+    def boom(args, now):
+        raise pt.GhError("gh repo view failed: not logged in")
+
+    monkeypatch.setattr(pt, "_dispatch", boom)
+    assert pt.main(["find", "--cwd", "."]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"error": "gh repo view failed: not logged in"}
+    assert "Traceback" not in captured.err
+
+
+def test_find_through_main_with_gh_signed_out_prints_the_no_pr_object(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "proj"
+    (repo / ".workflow_artifacts").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "feat/x"], check=True)
+    runner = fk.FakeRunner()
+    runner.add(["gh", "repo", "view"], 1, "", "not logged in")
+    monkeypatch.setattr(pt, "subprocess_runner", runner)
+    assert pt.main(["find", "--cwd", str(repo), "--repo", str(repo), "--pr", "7"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["pr"] is None and "not logged in" in out["gh_error"]
+
+
+def test_status_and_restart_flags_parse_through_the_cli(tmp_path):
+    path = make(tmp_path, owner_session="other", last_pass_at=fk.stamp(NOW - dt.timedelta(hours=5)))
+    done = cli("status", "--state", str(path), "--no-live", "--live-jobs", "job-1")
+    assert json.loads(done.stdout)["loop_status"] == "live"
+    done = cli("restart", "--state", str(path), "--session", "new", "--live-jobs", "job-1")
+    assert json.loads(done.stdout)["refusal"] == "not_stale"

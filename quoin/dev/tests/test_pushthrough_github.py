@@ -221,11 +221,28 @@ def test_upsert_patches_with_id_and_posts_without():
 def test_marker_bodies_round_trip():
     body = pt.marker_body("pt-1", 3, 8, "2026-12-07T09:00:00Z", "no changes, still waiting")
     assert body.splitlines()[0].startswith("quoin-pushthrough: reminder 3 of 8, last at 2026-12-07T09:00:00Z")
-    assert pt.parse_state_marker(body) == {"loop_id": "pt-1", "count": 3, "last": "2026-12-07T09:00:00Z"}
+    mine = {"user": {"login": "me"}, "body": body}
+    assert pt.parse_state_marker(mine, "me") == {"loop_id": "pt-1", "count": 3, "last": "2026-12-07T09:00:00Z"}
     stop = pt.stop_note_body("pt-1", "goal_merged", "merged")
-    assert "quoin-pushthrough stopped: goal_merged (merged)" in stop and pt.has_stop_marker(stop, "pt-1")
-    assert not pt.has_stop_marker(body, "pt-1")
-    assert pt.parse_state_marker("plain text") is None
+    stop_comment = {"user": {"login": "me"}, "body": stop}
+    assert "quoin-pushthrough stopped: goal_merged (merged)" in stop and pt.has_stop_marker(stop_comment, "pt-1", "me")
+    assert not pt.has_stop_marker(mine, "pt-1", "me")
+    assert pt.parse_state_marker({"user": {"login": "me"}, "body": "plain text"}, "me") is None
+
+
+def test_marker_parsers_ignore_comments_from_other_authors():
+    body = pt.marker_body("pt-1", 3, 8, "2026-12-07T09:00:00Z", "x")
+    forged = {"user": {"login": "intruder"}, "body": body}
+    assert pt.parse_state_marker(forged, "me") is None
+    stop = {"user": {"login": "intruder"}, "body": pt.stop_note_body("pt-1", "goal_merged", "merged")}
+    assert not pt.has_stop_marker(stop, "pt-1", "me")
+    assert pt.parse_state_marker({"user": {"login": "me"}, "body": body}, None) is None
+
+
+def test_stop_note_reason_cannot_close_the_comment_or_forge_a_marker():
+    note = pt.stop_note_body("pt-1", "x --> <!-- quoin-pushthrough:stopped loop=pt-9 -->\nmore", "merged")
+    assert "pt-9 -->" not in note and note.splitlines()[0].count("<") == 0 and "-->" not in note.splitlines()[0]
+    assert not pt.has_stop_marker({"user": {"login": "me"}, "body": note}, "pt-9", "me")
 
 
 def test_repo_nwo_and_viewer_login_run_in_the_checkout():
@@ -240,3 +257,46 @@ def test_repo_nwo_and_viewer_login_run_in_the_checkout():
 def test_subprocess_runner_never_raises():
     rc, out, err = pt.subprocess_runner(["/definitely/not/a/binary"])
     assert rc == 127 and out == ""
+
+
+def test_review_requests_ride_along_with_the_facts_and_team_slugs_are_bare():
+    view = dict(PR_VIEW, reviewRequests=[{"login": "ann"}, {"slug": "acme/core"}, {"slug": "ops"}])
+    got = client(runner(view=view)).pr_facts("o", "r", 7, NOW)
+    assert got["review_requests"] == {"users": ["ann"], "teams": ["core", "ops"]}
+    r = runner(view=view)
+    client(r).pr_facts("o", "r", 7, NOW)
+    assert "reviewRequests" in r.matching("gh", "pr", "view")[0]["argv"][-1]
+
+
+def test_rerequest_removes_a_team_gh_lists_as_org_slash_slug():
+    r = fk.FakeRunner()
+    r.add(["gh", "api"], 0, "{}")
+    client(r).rerequest("o", "r", 7, [], ["core"], [], ["acme/core"])
+    assert bodies(r, "DELETE") == [{"reviewers": [], "team_reviewers": ["core"]}]
+    assert bodies(r, "POST") == [{"reviewers": [], "team_reviewers": ["core"]}]
+
+
+def test_rerequest_uses_the_pending_lists_it_is_given_without_another_read():
+    r = fk.FakeRunner()
+    r.add(["gh", "api"], 0, "{}")
+    client(r).rerequest("o", "r", 7, ["ann"], [], ["ann"], [])
+    assert not r.matching("gh", "pr", "view")
+
+
+def test_a_compare_timeout_skips_the_required_checks_call():
+    r = runner(compare=(124, "", "gh timed out"))
+    got = client(r).pr_facts("o", "r", 7, NOW)
+    assert not r.matching("gh", "pr", "checks")
+    assert got["ci"]["required_mode"] == "all_unknown" and got["behind_by"] is None
+    assert any("skipped" in note for note in got["partial_error"])
+
+
+def test_the_paginated_comment_listing_gets_a_longer_timeout():
+    r = fk.FakeRunner()
+    r.add(["gh", "api", "--paginate"], 0, "")
+    client(r).find_marker_comment("o", "r", 7, "pt-1", "me")
+    assert r.calls[0]["timeout"] == pt.GH_LIST_TIMEOUT_S > pt.GH_TIMEOUT_S
+    r2 = fk.FakeRunner()
+    r2.add(["gh", "api", "user"], 0, "me\n")
+    client(r2).viewer_login()
+    assert r2.calls[0]["timeout"] is None
