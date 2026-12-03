@@ -114,3 +114,15 @@ def test_light_phase_lists_stay_in_sync():
     assert "AskUserQuestion" not in _section(LIGHT, "## Step 3 — Frame")
 
 
+
+
+def test_stage_confirm_never_recommends_unattended():
+    """The stage confirmation recommends proceeding here and spells out what an
+    unattended run gives up, so nobody picks it without knowing."""
+    confirm = LIGHT.split("**Confirm.**", 1)[1].split("**Parallel waves.**", 1)[0]
+    flat = " ".join(confirm.split())
+    assert "always the recommended option" in flat
+    assert "never recommended" in flat
+    assert "recommend it for" not in flat
+    for trade_off in ("no live view", "no pause between stages", "unreviewed"):
+        assert trade_off in flat

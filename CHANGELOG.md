@@ -6,6 +6,10 @@ All notable changes to Quoin are documented here. Format follows [Keep a Changel
 
 ### Changed
 
+- **The staged `/quoin:run` no longer recommends unattended runs** (v0.108.1). When you confirm a stage plan, proceeding here is the recommended option for any number of stages. The unattended option now says what it gives up: it runs in the background only, with no live view and no pause between stages, and r1 stages get no review (they are named when the plan has any).
+
+### Changed
+
 - **`quoin install` offers OpenCode support** (v0.106.0). The `opencode` add-on is now available: `quoin-opencode` 0.95.0, rebuilt as a small add-on, installs quoin's kept skills into OpenCode's global skills folder, writes a separate OpenCode profile for the open model (Qwen3 Coder through OpenRouter by default, read from `~/.config/quoin/open.json` when present) that `quoin-opencode run` launches with, and keeps the workctl broker. The old OpenCode pipeline engine stays on the `legacy` tag.
 
 ### Added
