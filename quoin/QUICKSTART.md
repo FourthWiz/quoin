@@ -109,6 +109,10 @@ Every session keeps its own record without a skill being invoked:
   when a branch is created.
 - `/quoin-task <name>` records the session as a task now; `/quoin-skip` turns the
   record off for the session.
+- The journal also holds decisions: `- <time> [session] decision: <chosen> over
+  <rejected> — <reason>`. The harvest writes the ones it finds in a session;
+  `task_record.py decision --session <id> --chosen ... --rejected ... --reason ...`
+  records one directly.
 - `python3 ~/.local/share/quoin/plugin/core/scripts/task_record.py status` lists
   open tasks.
 

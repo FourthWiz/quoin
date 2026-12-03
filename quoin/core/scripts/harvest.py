@@ -11,7 +11,9 @@ Lessons go to today's daily insights file
 /capture_insight writes, where the daily aggregation pass scores and promotes
 them. A lesson is dropped when ``lessons-learned.md`` or the same day's file
 already holds it; a lesson that comes back on a later day is written again so
-its recurrence counts. Instruction candidates (``CLAUDE.md``,
+its recurrence counts. A decision (the approach chosen, the alternative
+rejected, the reason) goes to the session's task journal through
+``task_record.decision``. Instruction candidates (``CLAUDE.md``,
 ``.claude/rules/``) go to ``.workflow_artifacts/memory/inbox.md`` with their
 task and source session, and take effect only when accepted.
 
@@ -19,7 +21,8 @@ Subcommands (JSON on stdout unless noted):
 
   question            print the harvest question (plain text)
   add                 parse a model reply (stdin) into candidates; lessons go to
-                      today's daily file, instructions to the inbox;
+                      today's daily file, decisions to the task journal,
+                      instructions to the inbox;
                       near-duplicates are dropped; marks the session harvested
   pending             transcripts of this project not yet harvested
   transcript-text     a transcript reduced to the conversation (plain text)
@@ -74,14 +77,15 @@ INSTRUCTION_TARGETS = re.compile(r"^(CLAUDE\.md|\.claude/rules/[A-Za-z0-9._-]+\.
 QUESTION = """Look back over this session for anything worth keeping beyond it:
 
 - lesson: a reusable engineering takeaway the session showed (a gotcha that cost time, a non-obvious pattern in this codebase, the reason for a decision that will be forgotten) that would help a later task in this project; its type is "gotcha" for something that went wrong or cost time, "pattern" otherwise;
+- decision: a choice between approaches made in this session that a later reader of the task would want explained: the approach chosen, the alternative rejected, and the reason;
 - instruction: a standing rule for agents working in this project, for CLAUDE.md or a file under .claude/rules/.
 
 Leave out task progress, one-off facts, personal preferences and anything obvious from the code. Most sessions have nothing; then say so.
 
-Give each fact once: a standing rule as an instruction only, anything else as a lesson only.
+Give each fact once: a standing rule as an instruction only, a choice made for this task as a decision only, anything else as a lesson only.
 
 Reply with JSON only, no prose:
-{"candidates": [{"kind": "lesson", "type": "gotcha", "happened": "<one sentence: what happened>", "text": "<the takeaway>", "applies_to": "<where it matters>"}, {"kind": "instruction", "target": "CLAUDE.md", "text": "<the rule as it should read>"}]}
+{"candidates": [{"kind": "lesson", "type": "gotcha", "happened": "<one sentence: what happened>", "text": "<the takeaway>", "applies_to": "<where it matters>"}, {"kind": "decision", "chosen": "<the approach taken>", "rejected": "<the alternative passed over>", "reason": "<why>"}, {"kind": "instruction", "target": "CLAUDE.md", "text": "<the rule as it should read>"}]}
 or {"candidates": []}"""
 
 
@@ -238,6 +242,11 @@ def parse_reply(reply: str) -> list[dict]:
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
+        if kind == "decision":
+            cand = {key: " ".join(str(item.get(key) or "").split()) for key in ("chosen", "rejected", "reason")}
+            if len(cand["chosen"]) >= 3 and len(cand["reason"]) >= 12:
+                out.append({"kind": "decision", **cand})
+            continue
         text = " ".join(str(item.get("text") or "").split())
         if kind not in ("lesson", "instruction") or len(text) < 12:
             continue
@@ -253,6 +262,34 @@ def parse_reply(reply: str) -> list[dict]:
             cand["target"] = target if INSTRUCTION_TARGETS.match(target) else "CLAUDE.md"
         out.append(cand)
     return out
+
+
+def _decision_words(cand: dict) -> set:
+    return _keywords(" ".join((cand["chosen"], cand["rejected"], cand["reason"])))
+
+
+def _write_decisions(cwd: str, session: str, cands: list[dict], threshold: float) -> tuple[int, int]:
+    """Decisions into the session's task journal; returns (written, dropped)."""
+    if not cands:
+        return 0, 0
+    try:
+        import task_record
+    except ImportError:
+        return 0, len(cands)
+    seen = [_keywords(line.split(" decision: ", 1)[-1]) for line in task_record.decisions_of(cwd, session)]
+    written = dropped = 0
+    for cand in cands:
+        words = _decision_words(cand)
+        if not words or any(_jaccard(words, other) >= threshold for other in seen):
+            dropped += 1
+            continue
+        # A session without a record (it never edited) has no journal to hold one.
+        if task_record.decision(cwd, session, cand["chosen"], cand["rejected"], cand["reason"]) is None:
+            dropped += 1
+            continue
+        seen.append(words)
+        written += 1
+    return written, dropped
 
 
 def _task_of(art: Path, session: str) -> str:
@@ -286,7 +323,8 @@ def _append_daily(art: Path, entries: list[str], when: _dt.datetime) -> None:
 
 def add(cwd: str, session: str, task: str, source: str, reply: str, *,
         now: _dt.datetime | None = None) -> dict:
-    """Write a reply's candidates: lessons to today's daily file, instructions to the inbox."""
+    """Write a reply's candidates: lessons to today's daily file, decisions to the
+    task journal, instructions to the inbox."""
     art = artifacts(cwd)
     when = now or _dt.datetime.now()
     task = task or _task_of(art, session)
@@ -300,8 +338,11 @@ def add(cwd: str, session: str, task: str, source: str, reply: str, *,
     threshold = _threshold()
     next_id = max((e["id"] for e in existing), default=0) + 1
     added, dropped = [], 0
-    blocks, daily = [], []
+    blocks, daily, decisions = [], [], []
     for cand in parse_reply(reply):
+        if cand["kind"] == "decision":
+            decisions.append(cand)
+            continue
         seen = daily_seen if cand["kind"] == "lesson" else inbox_seen
         words = _keywords(cand["text"] + " " + cand.get("happened", ""))
         if not words or any(_jaccard(words, other) >= threshold for other in seen):
@@ -326,8 +367,10 @@ def add(cwd: str, session: str, task: str, source: str, reply: str, *,
         if not body.endswith("\n"):
             body += "\n"
         path.write_text(body + "\n" + "\n".join(blocks), encoding="utf-8")
-    mark(cwd, session, f"{source}:{len(added) + len(daily)}")
-    return {"added": added, "daily": len(daily), "dropped": dropped}
+    written, skipped = _write_decisions(cwd, session, decisions, threshold)
+    dropped += skipped
+    mark(cwd, session, f"{source}:{len(added) + len(daily) + written}")
+    return {"added": added, "daily": len(daily), "decisions": written, "dropped": dropped}
 
 
 def list_entries(cwd: str, *, include_all: bool = False) -> list[dict]:

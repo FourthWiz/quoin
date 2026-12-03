@@ -5,7 +5,9 @@ A session that only reads leaves nothing. The first edit opens a record:
 
 - on a task branch, a task at ``.workflow_artifacts/<branch-slug>/`` with
   ``brief.md`` (the request verbatim, sessions, branch, repositories) and
-  ``journal.md`` (one line per completed turn), keyed by the branch name;
+  ``journal.md`` (one line per completed turn, plus decision lines naming the
+  approach chosen, the alternative rejected and the reason), keyed by the
+  branch name;
 - anywhere else, a provisional record keyed by the session: a journal only,
   never listed as a task, deleted after seven days, and promoted to a task
   when a later turn finds a task branch checked out.
@@ -38,11 +40,14 @@ EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 TRUNK_BRANCHES = frozenset({"main", "master", "develop", "development", "trunk", "dev"})
 JOURNAL_FILES_SHOWN = 8
 ANSWER_CHARS = 160
+DECISION_CHARS = 200
+DECISION_REASON_CHARS = 400
 STALE_DAYS = 7
 LIFECYCLE_INTERVAL = 30 * 60
 ACTIVE_STATUSES = ("open", "review")
 _PR_URL = re.compile(r"https://github\.com/[^/\s]+/([^/\s]+)/pull/\d+")
 _COMMIT_LINE = re.compile(r"^\[[^\]]+ [0-9a-f]{7,}\]", re.M)
+_DECISION_LINE = re.compile(r"^- \S+ \S+ \[[^\]]*\] decision: ")
 _CD_PREFIX = re.compile(r"""^\s*cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*&&""")
 
 
@@ -360,6 +365,49 @@ def journal(cwd: str, session: str, answer: str, files: list[str] | None = None)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)
     state["pending_files"] = []
+    save_state(art, state)
+    return state
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def decision_line(session: str, chosen: str, rejected: str, reason: str, *, at: str | None = None) -> str:
+    """The journal line for a decision: what was chosen, over what, and why."""
+    what = _clip(chosen, DECISION_CHARS)
+    if rejected.strip():
+        what += f" over {_clip(rejected, DECISION_CHARS)}"
+    return f"- {at or _now()} [{session[:8]}] decision: {what} — {_clip(reason, DECISION_REASON_CHARS)}\n"
+
+
+def decisions_of(cwd: str, session: str) -> list[str]:
+    """The decision lines already in the journal the session writes to."""
+    art = artifacts_dir(cwd)
+    state = load_state(art, session)
+    if not state or state["kind"] == "skip":
+        return []
+    try:
+        text = _journal_path(art, state).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if _DECISION_LINE.match(line)]
+
+
+def decision(cwd: str, session: str, chosen: str, rejected: str, reason: str) -> dict | None:
+    """Append a decision to the session's journal, when the session has a record."""
+    if not chosen.strip() or not reason.strip():
+        return None
+    art = artifacts_dir(cwd)
+    state = load_state(art, session)
+    if not state or state["kind"] == "skip":
+        return None
+    _maybe_promote(art, state)
+    path = _journal_path(art, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(decision_line(session, chosen, rejected, reason))
     save_state(art, state)
     return state
 
@@ -787,6 +835,10 @@ def main(argv: list[str] | None = None) -> int:
     p_open = with_session(sub.add_parser("open", help="open the record on an edit; JSON body on stdin"))
     p_open.add_argument("--file")
     p_journal = with_session(sub.add_parser("journal", help="append a turn; JSON {answer, files} on stdin"))
+    p_decision = with_session(sub.add_parser("decision", help="record a decision in the task journal"))
+    p_decision.add_argument("--chosen", required=True, help="the approach taken")
+    p_decision.add_argument("--rejected", default="", help="the alternative passed over")
+    p_decision.add_argument("--reason", required=True, help="why the chosen approach won")
     p_rename = with_session(sub.add_parser("rename", help="name the task"))
     p_rename.add_argument("--name", required=True)
     p_task = with_session(sub.add_parser("task", help="turn the session into a task"))
@@ -857,6 +909,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "journal":
         state = journal(args.cwd, args.session, body.get("answer", ""), body.get("files") or [])
+    elif args.cmd == "decision":
+        state = decision(args.cwd, args.session, args.chosen, args.rejected, args.reason)
     elif args.cmd == "rename":
         state = rename(args.cwd, args.session, args.name)
     elif args.cmd == "task":

@@ -306,3 +306,39 @@ def test_commit_runs_the_discovery_check(repo, monkeypatch):
     assert len(calls) == 1
     argv = calls[0]
     assert argv[1].endswith("discovery_dirty.py") and argv[argv.index("--task") + 1] == "feat/commit"
+
+
+def test_decision_is_journaled_with_its_reason(repo):
+    _git(repo, "checkout", "-q", "-b", "feat/pick")
+    tr.open_record(str(repo), "d1", str(repo / "a.py"))
+    assert tr.decision(str(repo), "d1", "sqlite", "postgres", "a single local user needs no server") is not None
+    assert tr.decision(str(repo), "d1", "plain   files", "", "nothing else\nreads them") is not None
+    lines = (_art(repo) / "feat-pick" / "journal.md").read_text().splitlines()
+    assert lines[0].endswith("[d1] decision: sqlite over postgres — a single local user needs no server")
+    assert lines[1].endswith("[d1] decision: plain files — nothing else reads them")
+    assert tr.decisions_of(str(repo), "d1") == lines
+    assert tr.decision(str(repo), "d1", "x", "y", "  ") is None
+    assert tr.decision(str(repo), "unknown", "x", "y", "because") is None
+
+
+def test_decision_on_a_provisional_record_follows_its_promotion(repo):
+    tr.open_record(str(repo), "p1", str(repo / "a.py"))
+    tr.decision(str(repo), "p1", "a flag", "a new command", "fewer entry points to document")
+    _git(repo, "checkout", "-q", "-b", "feat/later")
+    tr.journal(str(repo), "p1", "Done.")
+    text = (_art(repo) / "feat-later" / "journal.md").read_text()
+    assert "decision: a flag over a new command — fewer entry points to document" in text
+
+
+def test_decision_command_writes_the_same_line(repo):
+    _git(repo, "checkout", "-q", "-b", "feat/cli-decide")
+    tr.open_record(str(repo), "c1", str(repo / "a"))
+    out = subprocess.run(
+        [sys.executable, str(SCRIPT), "decision", "--cwd", str(repo), "--session", "c1",
+         "--chosen", "sqlite", "--rejected", "postgres", "--reason", "a single local user needs no server"],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(out.stdout)["kind"] == "task"
+    line = (_art(repo) / "feat-cli-decide" / "journal.md").read_text().splitlines()[-1]
+    stamp = line.split(" [", 1)[0][2:]
+    assert line + "\n" == tr.decision_line("c1", "sqlite", "postgres", "a single local user needs no server", at=stamp)

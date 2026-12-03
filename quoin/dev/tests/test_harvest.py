@@ -6,6 +6,7 @@ without a harvest are picked up at the next start."""
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -58,7 +59,7 @@ def _daily(proj, when=DAY1):
 
 def test_lesson_lands_in_todays_daily_file_not_the_inbox(proj):
     out = hv.add(str(proj), "s1", "feat/pay", "compaction", "Here you go:\n" + GOTCHA, now=DAY1)
-    assert out == {"added": [], "daily": 1, "dropped": 0}
+    assert out == {"added": [], "daily": 1, "decisions": 0, "dropped": 0}
     assert not (proj / ".workflow_artifacts" / "memory" / "inbox.md").exists()
     path = _daily(proj)
     assert path.name == "insights-2026-12-03.md"
@@ -99,7 +100,7 @@ def test_lesson_type_comes_from_the_reply_or_defaults(proj):
 def test_same_day_duplicate_dropped_next_day_duplicate_written(proj):
     hv.add(str(proj), "s1", "", "compaction", GOTCHA, now=DAY1)
     assert hv.add(str(proj), "s2", "", "deferred", SAME_GOTCHA_REWORDED, now=DAY1) == {
-        "added": [], "daily": 0, "dropped": 1}
+        "added": [], "daily": 0, "decisions": 0, "dropped": 1}
     assert _daily(proj).read_text().count("**Insight:**") == 1
     assert hv.add(str(proj), "s3", "", "deferred", SAME_GOTCHA_REWORDED, now=DAY2)["daily"] == 1
     assert _daily(proj, DAY2).read_text().count("**Insight:**") == 1
@@ -107,7 +108,7 @@ def test_same_day_duplicate_dropped_next_day_duplicate_written(proj):
 
 def test_repeating_an_instruction_adds_nothing(proj):
     hv.add(str(proj), "s1", "", "compaction", RULE)
-    assert hv.add(str(proj), "s2", "", "deferred", RULE) == {"added": [], "daily": 0, "dropped": 1}
+    assert hv.add(str(proj), "s2", "", "deferred", RULE) == {"added": [], "daily": 0, "decisions": 0, "dropped": 1}
     assert len(hv.list_entries(str(proj), include_all=True)) == 1
 
 
@@ -134,7 +135,7 @@ def test_none_and_malformed_replies_add_nothing(proj):
 def test_claude_md_candidate_waits_in_the_inbox(proj):
     both = json.dumps({"candidates": json.loads(GOTCHA)["candidates"] + json.loads(RULE)["candidates"]})
     out = hv.add(str(proj), "s1", "feat/pay", "compaction", both, now=DAY1)
-    assert out == {"added": [1], "daily": 1, "dropped": 0}
+    assert out == {"added": [1], "daily": 1, "decisions": 0, "dropped": 0}
     [entry] = hv.list_entries(str(proj))
     assert (entry["kind"], entry["status"], entry["task"], entry["session"], entry["source"], entry["target"]) == (
         "instruction", "pending", "feat/pay", "s1", "compaction", "CLAUDE.md")
@@ -291,3 +292,52 @@ def test_command_line(proj):
     assert json.loads(run("add", "--cwd", str(proj), "--session", "c2", "--source", "pr", stdin=GOTCHA))["daily"] == 1
     assert len(json.loads(run("list", "--cwd", str(proj)))) == 1
     assert json.loads(run("reject", "--cwd", str(proj), "--id", "1"))["ok"] is True
+
+
+DECISION = json.dumps({"candidates": [{
+    "kind": "decision",
+    "chosen": "a first-session-start trigger",
+    "rejected": "a launchd job",
+    "reason": "no scheduler precedent exists and it also covers sessions without mods",
+}]})
+
+
+def _record(proj, session):
+    import task_record as tr
+
+    tr.save_state(proj / ".workflow_artifacts", {
+        "session": session, "kind": "task", "key": "feat/mem", "dir": "feat-mem", "name": "mem",
+        "named": True, "pending_files": [],
+    })
+    return proj / ".workflow_artifacts" / "feat-mem" / "journal.md"
+
+
+def test_harvested_decision_lands_in_the_task_journal_with_its_reason(proj):
+    journal = _record(proj, "sess-decide-1")
+    out = hv.add(str(proj), "sess-decide-1", "", "compaction", DECISION, now=DAY1)
+    assert out == {"added": [], "daily": 0, "decisions": 1, "dropped": 0}
+    lines = journal.read_text().splitlines()
+    assert len(lines) == 1
+    assert re.match(
+        r"^- \d{4}-\d\d-\d\d \d\d:\d\d \[sess-dec\] decision: a first-session-start trigger "
+        r"over a launchd job — no scheduler precedent exists and it also covers sessions without mods$", lines[0])
+    assert not _daily(proj).exists()
+    assert hv._load_ledger(proj / ".workflow_artifacts")["sessions"]["sess-decide-1"]["result"] == "compaction:1"
+
+
+def test_a_decision_harvested_twice_is_journaled_once(proj):
+    journal = _record(proj, "s1")
+    hv.add(str(proj), "s1", "", "compaction", DECISION, now=DAY1)
+    assert hv.add(str(proj), "s1", "", "pr", DECISION, now=DAY1)["decisions"] == 0
+    assert len(journal.read_text().splitlines()) == 1
+
+
+def test_decision_without_a_record_or_a_reason_is_dropped(proj):
+    assert hv.add(str(proj), "nobody", "", "deferred", DECISION, now=DAY1) == {
+        "added": [], "daily": 0, "decisions": 0, "dropped": 1}
+    no_reason = json.dumps({"candidates": [{"kind": "decision", "chosen": "x approach", "rejected": "y"}]})
+    assert hv.parse_reply(no_reason) == []
+
+
+def test_question_asks_for_decisions():
+    assert '"kind": "decision"' in hv.QUESTION and "rejected" in hv.QUESTION
