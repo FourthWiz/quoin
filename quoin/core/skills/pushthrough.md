@@ -36,8 +36,10 @@ needs a person.
 ## Preconditions
 
 - The host CLI is installed and signed in.
-- The runtime can schedule a recurring prompt inside the session. Without it
-  the start stops with a clear message and nothing keeps running.
+- The runtime can schedule a recurring prompt inside the session, or, for the
+  preferred cloud runs, the runtime's cloud scheduler is available and has
+  access to the repository. Without a session scheduler a local start stops
+  with a clear message and nothing keeps running.
 - For Slack nudges: a connector that can search messages and post a thread reply
   as the person. Without one, nudges go through the host instead.
 
@@ -67,8 +69,19 @@ needs a person.
    (owned by a closed session) can be restarted with its count kept, or
    replaced. A stopped loop is replaced by a fresh one with a fresh count. A
    corrupt state file can only be replaced.
-8. **Local runs.** The loop runs inside the person's session and ends when the
-   session closes. Cloud mode is not available yet in this version.
+8. **Where it runs.** Cloud first. A cloud loop is a chain of one-off runs of
+   the runtime's cloud scheduler, where each run books the next one only when no
+   stop condition fired, or, as the selectable fallback, one recurring hourly
+   schedule bounded to the lifetime. A chain that ends without a stop note is
+   reported on the next start or status, and the person decides whether to stop
+   it and start a new one. A cloud Slack loop needs an existing thread and the
+   person's Slack id. When cloud is not possible (the person asked for local,
+   the setting turns cloud off, Slack is only connected on this machine, the
+   cloud scheduler or repository access is missing, or creation failed) the loop
+   runs locally inside the person's session and ends when the session closes,
+   and the reason is printed. Before anything starts the confirmation names the
+   location, the cadence, the expected number of runs, the stop report channels
+   and the platform facts that are not yet verified.
 
 ## Stop semantics
 
@@ -77,11 +90,12 @@ the reminder cap; the end of its lifetime (seven days); a draft flip; required
 checks failing or stuck pending for hours; a conflict that blocks the branch
 update; missing permission to update the branch; repeated read errors; a review
 request that could not be restored; or `stop` from the user. Each stop prints the reason and the final PR state, and removes the
-scheduled job.
+scheduled job. A cloud loop also leaves a stop note on the PR, so a run that is
+still pending sees it and ends without booking another, and sends the person a
+direct message with the report when their messaging account is connected.
 
 ## Out of scope
 
 - Merging, enabling auto-merge, pushing, rebasing or editing code.
 - Nudging anyone not named in the confirmed recipient list.
 - Starting from any other skill or from a pipeline.
-- Runs that outlive the session (the cloud chain is a later stage).

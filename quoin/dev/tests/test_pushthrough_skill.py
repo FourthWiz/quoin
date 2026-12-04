@@ -12,6 +12,7 @@ PKG = Path(__file__).resolve().parent.parent.parent
 SKILL = PKG / "adapters" / "claude" / "skills" / "pushthrough"
 SKILL_MD = SKILL / "SKILL.md"
 TICK_MD = SKILL / "tick.md"
+CLOUD_MD = SKILL / "cloud.md"
 CORE_MD = PKG / "core" / "skills" / "pushthrough.md"
 sys.path.insert(0, str(PKG / "core" / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fakes"))
@@ -39,9 +40,23 @@ def tick():
 
 
 @pytest.fixture(scope="module")
+def cloud():
+    return CLOUD_MD.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def cregions(cloud):
+    out = {name: region(cloud, "## " + name) for name in ("Create", "Stop", "Status", "Reap", "Dead loop")}
+    anchors = {"Create": "init --mode cloud", "Stop": "stop --state", "Status": "cloud-sync", "Reap": "live", "Dead loop": "chain_dead"}
+    for name, text in out.items():
+        assert text.strip() and anchors[name] in text, name
+    return out
+
+
+@pytest.fixture(scope="module")
 def regions(skill):
-    out = {name: region(skill, "## " + name) for name in ("Start", "Stop", "Status", "Rules")}
-    anchors = {"Start": "init", "Stop": "stop --state", "Status": "status --state", "Rules": "Never merge"}
+    out = {name: region(skill, "## " + name) for name in ("Start", "Reap", "Stop", "Status", "Rules")}
+    anchors = {"Start": "init", "Reap": "reap --schedules", "Stop": "stop --state", "Status": "status --state", "Rules": "Never merge"}
     for name, text in out.items():
         assert text.strip() and anchors[name] in text, name
     return out
@@ -85,7 +100,7 @@ def test_start_names_every_confirmation_field(regions):
     start = regions["Start"]
     for word in ("PR", "local", "ends when this session closes", "channel", "recipients", "window", "time zone", "cap", "lifetime"):
         assert word in start, word
-    for word in ("AskUserQuestion", "no PR found", "not available yet", "CronCreate", "set-job", "--self-slack", "recurring: true"):
+    for word in ("AskUserQuestion", "no PR found", "cloud first", "CronCreate", "set-job", "--self-slack", "recurring: true", "runs in the cloud"):
         assert word in start, word
     assert "allow" in start
 
@@ -182,10 +197,14 @@ def test_stale_restart_confirmation_fields_come_from_the_status_payload(regions,
         assert "`%s`" % key in restart and key in payload, key
 
 
-def test_scheduler_absence_is_refused_before_the_confirmation(regions):
+def test_scheduler_absence_is_refused_in_the_local_branch_before_the_confirmation(regions):
     start = regions["Start"]
     step2 = start.split("\n2. ")[1].split("\n3. ")[0]
-    assert "no `CronCreate` schema" in step2 and "nothing is written" in step2
+    assert "CronCreate" not in step2
+    step5 = start.split("\n5. ")[1].split("\n6. ")[0]
+    local = step5[step5.index("Local branch:"):]
+    assert "no `CronCreate` schema" in local and "nothing is written" in local
+    assert start.index("\n5. ") < start.index("\n6. ")
 
 
 def test_temp_files_are_deleted_on_every_exit(regions):
@@ -210,16 +229,18 @@ def _helper_commands(text):
     return found
 
 
-def test_prose_helper_commands_parse_against_the_real_parser(skill, tick):
+def test_prose_helper_commands_parse_against_the_real_parser(skill, tick, cloud):
     import re
 
     values = {
         "SID": "s1", "JOBS": "j1", "P": "/p/s.json", "STATE": "/p/s.json", "PR": "7", "URL": "https://github.com/o/r/pull/7",
         "FILE": "/p/f.json", "ID": "U1", "W": "w", "T": "t", "N": "3", "TS": "1.2", "C": "slack", "K": "1",
+        "M": "chain", "MODE": "cloud",
     }
     parser = pt._build_parser()
     seen = set()
-    for subcmd, rest in _helper_commands(skill) + _helper_commands(tick):
+    cloud_commands = _helper_commands(cloud)
+    for subcmd, rest in _helper_commands(skill) + _helper_commands(tick) + cloud_commands:
         rest = re.sub(r"\([^)]*\)", "", rest)
         rest = re.sub(r"\[([^\]]*)\]", lambda m: m.group(1), rest)
         rest = rest.replace("...", "").replace("@FILE", "@/p/f.json")
@@ -233,3 +254,130 @@ def test_prose_helper_commands_parse_against_the_real_parser(skill, tick):
         assert args.cmd == subcmd
         seen.add(subcmd)
     assert {"find", "init", "restart", "set-job", "loop-prompt", "stop", "status", "record-nudge"} <= seen
+    assert {"cloud-facts", "cron", "next-run", "set-schedule", "render-cloud-prompt", "cloud-sync", "reap", "tick"} <= seen
+    ticks = [rest for subcmd, rest in cloud_commands if subcmd == "tick"]
+    assert any("--stateless" in shlex.split(rest) for rest in ticks)
+
+
+# --- cloud loops ----------------------------------------------------------------
+
+
+def test_every_cloud_region_has_content(cregions):
+    assert set(cregions) == {"Create", "Stop", "Status", "Reap", "Dead loop"}
+
+
+def test_core_doc_describes_the_cloud_contract():
+    text = CORE_MD.read_text(encoding="utf-8")
+    assert "not available yet" not in text and "later stage" not in text
+    for word in ("chain of one-off runs", "recurring hourly", "stop note", "direct message", "Slack id", "reason is printed"):
+        assert word in text, word
+
+
+def test_tool_probe_also_loads_the_schedule_tools(skill):
+    probe = skill[skill.index("Tool probe:"):skill.index("## Start")]
+    assert "schedule_tool" in probe and "query `schedule`" in probe and PROBE in probe
+
+
+def test_start_names_every_local_reason(regions):
+    step5 = regions["Start"].split("\n5. ")[1].split("\n6. ")[0]
+    for word in ("`--local` given", "off", "account_connector_prefix", "thread", "Slack id", "unavailable", "GitHub access", "creation fails", "cloud.md"):
+        assert word in step5, word
+    assert "H cloud-facts" in regions["Start"] or "`FACTS`" in step5
+
+
+def test_start_checks_for_a_running_cloud_loop_before_init(regions):
+    start = regions["Start"]
+    assert start.index("Duplicate check") < start.index("`H init --dry-run")
+    assert "live: true" in start and "a cloud loop for this PR already runs" in start
+    assert start.index("cloud-sync") < start.index("`live`")
+
+
+def test_reap_precedes_find_in_start_stop_and_status(regions):
+    for name in ("Start", "Stop", "Status"):
+        text = regions[name]
+        assert text.index("Reap") < text.index("H find"), name
+
+
+def test_reap_deletes_only_what_the_helper_marks(regions):
+    reap = regions["Reap"]
+    assert "reap --schedules" in reap and "`reap` true" in reap and "cli_can_delete_schedule" in reap and "web UI" in reap
+    assert reap.index("reap --schedules") < reap.index("delete its `id`")
+
+
+def test_confirmation_names_the_cloud_facts(regions):
+    step6 = regions["Start"].split("\n6. ")[1].split("\n7. ")[0]
+    for word in ("version_note", "QUOIN_PUSHTHROUGH_CLOUD=recurring", "expected_runs", "stop_report", "subscription usage", "unverified", "chain_broken"):
+        assert word in step6, word
+    assert "AskUserQuestion" in step6 and step6.index("unverified") < step6.index("AskUserQuestion")
+
+
+def test_a_cloud_start_hands_over_to_the_create_procedure(regions):
+    step7 = regions["Start"].split("\n7. ")[1].split("\n8. ")[0]
+    assert "cloud.md `## Create`" in step7
+
+
+def test_create_orders_init_prompt_schedule_and_first_pass(cregions):
+    create = cregions["Create"]
+    assert create.index("init --mode cloud") < create.index("render-cloud-prompt") < create.index("set-schedule") < create.index("tick --stateless")
+    assert "--no-chain" in create[create.index("tick --stateless"):]
+    assert "cron_at_create" in create and "hourly cron" in create
+    assert create.index("cloud_create_failed") < create.index("AskUserQuestion") < create.index("set-schedule")
+    assert "run locally instead" in create and "cancel" in create
+    assert "next-run" in create and "cron --state P" in create
+
+
+def test_create_stops_a_replaced_loop_and_retries_a_missing_note_before_init(cregions):
+    create = cregions["Create"]
+    step1 = create.split("\n2. ")[0]
+    assert "stop --state P --reason stopped_by_user" in step1 and "stop_note_posted" in step1 and "once more" in step1
+    assert "not starting a second one" in step1
+    assert create.index("not starting a second one") < create.index("init --mode cloud")
+
+
+def test_dead_loop_asks_before_stopping_and_status_only_reports(cregions):
+    dead = cregions["Dead loop"]
+    assert "seems to have ended without a stop note" in dead
+    assert dead.index("AskUserQuestion") < dead.index("stop --state") and "chain_dead" in dead
+    status_branch = dead[dead.index("- Status:"):]
+    assert "stop --state" not in status_branch and "read-only" in status_branch
+    assert "stop --state" not in cregions["Status"]
+    assert "Dead loop" in cregions["Status"] and "loop_dead" in cregions["Status"]
+
+
+def test_cloud_stop_posts_the_note_before_deleting_and_names_the_web_ui(cregions):
+    stop = cregions["Stop"]
+    assert stop.index("stop --state P --reason stopped_by_user") < stop.index("delete the enabled ones")
+    assert "the next cloud run will see the stop note and exit without booking another; you can delete it now in the web UI" in stop
+    assert "cli_can_delete_schedule" in stop
+
+
+def test_cloud_status_syncs_with_the_schedule_list(cregions):
+    status = cregions["Status"]
+    assert "cloud-sync --state P --schedules" in status and "last_reminder" in status and status.index("cloud-sync") < status.index("status --state P")
+
+
+def test_stop_and_status_hand_cloud_loops_to_cloud_md(regions):
+    assert "cloud.md `## Stop`" in regions["Stop"] and "cloud.md `## Status`" in regions["Status"]
+    assert "cloud.md `## Dead loop`" in regions["Start"]
+
+
+def test_rules_keep_cloud_runs_confirmed(regions):
+    assert "no cloud schedule is created without the confirmed summary" in regions["Rules"]
+
+
+def test_cloud_md_uses_no_variables_except_the_plugin_root(cloud):
+    stripped = cloud.replace("${CLAUDE_PLUGIN_ROOT}", "")
+    assert "${" not in stripped
+    for line in cloud.splitlines():
+        assert not line.lstrip("`$ ").startswith(("rm ", "mv ", "rmdir ")), line
+
+
+def test_cloud_prose_has_no_new_runtime_in_the_core_doc():
+    text = CORE_MD.read_text(encoding="utf-8")
+    for token in ("CronCreate", "ToolSearch", "AskUserQuestion", "${CLAUDE_PLUGIN_ROOT}", "claude.ai"):
+        assert token not in text, token
+
+
+def test_skill_command_prose_covers_every_new_helper_command(skill, cloud):
+    names = {sub for sub, _ in _helper_commands(skill)} | {sub for sub, _ in _helper_commands(cloud)}
+    assert {"cloud-facts", "reap", "cloud-sync", "next-run", "cron", "set-schedule", "render-cloud-prompt", "tick", "stop"} <= names
