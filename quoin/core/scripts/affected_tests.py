@@ -379,6 +379,26 @@ _DOCS_TO_TESTS: tuple[tuple[str, str], ...] = (
         "quoin/dev/tests/test_authored_content_rule_pointers.py",
     ),
     (
+        "quoin/adapters/claude/skills/pushthrough/SKILL.md",
+        "quoin/dev/tests/test_pushthrough_skill.py",
+    ),
+    (
+        "quoin/adapters/claude/skills/pushthrough/tick.md",
+        "quoin/dev/tests/test_pushthrough_skill.py",
+    ),
+    (
+        "quoin/core/skills/pushthrough.md",
+        "quoin/dev/tests/test_pushthrough_skill.py",
+    ),
+    (
+        "quoin/adapters/claude/skills/pushthrough/cloud.md",
+        "quoin/dev/tests/test_pushthrough_skill.py",
+    ),
+    (
+        "quoin/docs/pushthrough-cloud-verification.md",
+        "quoin/dev/tests/test_pushthrough_cloud.py",
+    ),
+    (
         "quoin/adapters/claude/skills/review/SKILL.md",
         "quoin/dev/tests/test_authored_content_rule_pointers.py",
     ),
