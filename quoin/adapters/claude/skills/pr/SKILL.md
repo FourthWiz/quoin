@@ -50,7 +50,8 @@ comments before check 5. Non-blocking. Set `cleanup_committed=false`
 before 4a:
 
 - 4a. `clean_at_entry` = (`git status --porcelain` empty). Dirty → skip
-  check 4, go to check 5.
+  check 4 (say so in the report when only untracked files caused it), go
+  to check 5.
 - 4b. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/comment_cleanup.py --base <base_ref>
   --apply --format json` (cat 1+2); its changed files = `script_files`.
   Exit 3 error `worktree not clean at entry` ENDS check 4 here — no
@@ -96,19 +97,21 @@ stages untracked files); name those files in the final report as a note.
 It fetches the base and, when the branch is behind, rebases onto it,
 resolving a version-line conflict (base side) and a conflict in
 `CHANGELOG.md`'s `## [Unreleased]` section (both sides kept) itself.
-- `up_to_date` or `rebased`: continue; `rebased=true` when rebased, and
-  keep its `lease`.
+- `up_to_date` or `rebased`: continue; `rebased=true` when rebased. Keep
+  its `lease` and its `upstream` (the fetched base commit).
 - `conflict` (exit 3): the rebase was aborted, nothing changed. STOP and
   list `files`: "The branch conflicts with <base_name> in: <files>. Rebase
   onto origin/<base_name>, resolve, and run /pr again." Push nothing.
-- `error`: report it and STOP.
+- `error` (exit 2: a rebase already in progress, remote commits missing
+  locally, an untracked file in the way, a failed fetch): report its
+  `error` and STOP. Push nothing.
 
 **Check 6 — push state check** — `already_pushed` from check 5b's output
 (`git ls-remote` on the current branch).
 
 ### Step 2: Version bump (decided, never asked)
 
-Run `pr_preflight.py bump --base-ref <base_ref> --apply`, adding
+Run `pr_preflight.py bump --base-ref <upstream from check 5b> --apply`, adding
 `--bump minor|major` when the user passed one (`QUOIN_PR_DEFAULT_BUMP` sets
 the default, else patch). Per version file (`pyproject.toml`,
 `package.json`, `setup.cfg`, `Cargo.toml`, `__about__.py`, `_version.py`,
@@ -123,7 +126,7 @@ branch's version with the base's:
 
 On a bump it also relabels the branch's own `(vX.Y.Z)` changelog entries
 and commits `chore: bump version to X.Y.Z`. Set
-`version_bump_committed` to its `committed`.
+`version_bump_committed` to its `committed`; `error` → report and STOP.
 
 ### Step 3: Push to remote (conditional)
 
@@ -135,7 +138,8 @@ and commits `chore: bump version to X.Y.Z`. Set
    `git push --force-with-lease=<lease> -u origin "$(git branch --show-current)"`
    — never a plain `--force`, never force-push a branch that was not pushed.
 3. Otherwise: run `git push -u origin "$(git branch --show-current)"`.
-   - If push fails, report the error and STOP.
+
+If a push fails (a rejected lease included), report the error and STOP.
 
 ### Step 4: Create PR
 
@@ -152,7 +156,7 @@ and commits `chore: bump version to X.Y.Z`. Set
    - Strip common prefixes: `feat/`, `fix/`, `chore/`, `refactor/`, `test/`, `docs/`.
    - Convert kebab-case to title case (split on `-`, capitalize each word).
    - If the branch has a ticket prefix (e.g., `IVG-53`), keep it: `IVG-53: Pr Skill`.
-   - If the derived title looks wrong or ambiguous, ask the user to confirm or override.
+   - If the derived title looks wrong or ambiguous, use it anyway and say so in the final report (no question).
 
 4. **Create PR:**
    ```bash
@@ -190,7 +194,8 @@ and read `changed`: the repositories where this branch has changes. When it
 names only this repository, skip to Step 5.
 
 Otherwise, for each other repository in `changed`, in its folder: run Step 3
-(push), then Step 4 with that repository's own default branch as the base and
+(push) with that repository's own `already_pushed` (`git ls-remote`) and
+`rebased=false`, so a sibling is never force-pushed, then Step 4 with that repository's own default branch as the base and
 its own diff for the body, adding a line under `## Related` for each sibling
 repository. Then link them all:
 `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/link_prs.py <url> <url> ...` (every PR

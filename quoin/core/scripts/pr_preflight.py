@@ -18,7 +18,10 @@ time:
     conflict aborts the rebase and exits 3 with the conflicting files, so
     nothing is changed. Prints ``action`` (``up_to_date`` | ``rebased`` |
     ``conflict`` | ``error``), ``behind``, ``already_pushed`` and ``lease``
-    (the ``--force-with-lease`` value to push with after a rebase).
+    (the ``--force-with-lease`` value to push with after a rebase) and
+    ``upstream`` (the base commit, for ``bump --base-ref``). It refuses
+    (``error``) when a rebase is already in progress or the remote branch
+    has commits the local branch lacks, so a lease push cannot drop them.
 
 ``bump --base-ref REF [--bump patch|minor|major] [--apply]``
     Decides the version bump per version file by comparing the branch's
@@ -142,13 +145,16 @@ def _show(repo: Path, ref: str, path: str) -> str | None:
 def relabel_changelog(text: str, base_text: str | None, version: str) -> str:
     """Point the branch's own changelog entries at ``version``.
 
-    Only lines the base does not have are touched, so released entries and
-    the base's own unreleased entries keep their labels.
+    Only lines of the ``## [Unreleased]`` section that the base does not
+    have are touched, so released entries and the base's own unreleased
+    entries keep their labels.
     """
     base_lines = set((base_text or "").splitlines())
-    out = []
+    out, unreleased = [], False
     for line in text.splitlines(keepends=True):
-        if line.rstrip("\r\n") not in base_lines:
+        if line.startswith("## "):
+            unreleased = line.startswith("## [Unreleased]")
+        elif unreleased and line.rstrip("\r\n") not in base_lines:
             line = _LABEL.sub(f"(v{version})", line)
         out.append(line)
     return "".join(out)
@@ -157,7 +163,10 @@ def relabel_changelog(text: str, base_text: str | None, version: str) -> str:
 # ── conflict resolution ──────────────────────────────────────────────────────
 
 def _hunks(text: str):
-    """Split conflicted text into plain lines and (ours, theirs) hunks."""
+    """Split conflicted text into plain lines and (ours, base, theirs) hunks.
+
+    ``base`` is None unless the conflict was written in diff3 style.
+    """
     lines = text.splitlines(keepends=True)
     parts, i = [], 0
     while i < len(lines):
@@ -165,22 +174,24 @@ def _hunks(text: str):
             parts.append(lines[i])
             i += 1
             continue
-        ours, theirs, side = [], [], "ours"
+        ours, base, theirs, side = [], None, [], "ours"
         i += 1
         while i < len(lines) and not lines[i].startswith(">>>>>>>"):
             line = lines[i]
             if line.startswith("|||||||"):
-                side = "base"
+                side, base = "base", []
             elif line.startswith("=======") and side in ("ours", "base"):
                 side = "theirs"
             elif side == "ours":
                 ours.append(line)
+            elif side == "base":
+                base.append(line)
             elif side == "theirs":
                 theirs.append(line)
             i += 1
         if i >= len(lines):
             raise ValueError("unterminated conflict")
-        parts.append((ours, theirs))
+        parts.append((ours, base, theirs))
         i += 1
     return parts
 
@@ -188,12 +199,14 @@ def _hunks(text: str):
 def resolve_version_conflict(path: str, text: str) -> str | None:
     """Take the base side of hunks that differ only in the version line."""
     pattern = _pattern_for(path)
-    out = []
-    for part in _hunks(text):
+    out, parts = [], _hunks(text)
+    if not any(isinstance(p, tuple) for p in parts):
+        return None
+    for part in parts:
         if isinstance(part, str):
             out.append(part)
             continue
-        ours, theirs = part
+        ours, _base, theirs = part
 
         def strip(side):
             return [pattern.sub(r"\g<1>X\g<3>", line) for line in side]
@@ -209,16 +222,24 @@ def _blank(line: str) -> bool:
 
 
 def resolve_changelog_conflict(text: str) -> str | None:
-    """Keep both sides of hunks inside ``## [Unreleased]``, branch entries first."""
-    out, section = [], None
-    for part in _hunks(text):
+    """Keep both sides of hunks inside ``## [Unreleased]``, branch entries first.
+
+    Only hunks where both sides purely add lines are resolved: a diff3 base
+    section must be blank, or an edited or removed entry would come back.
+    """
+    out, section, parts = [], None, _hunks(text)
+    if not any(isinstance(p, tuple) for p in parts):
+        return None
+    for part in parts:
         if isinstance(part, str):
             if part.startswith("## "):
                 section = part
             out.append(part)
             continue
-        ours, theirs = part
+        ours, common, theirs = part
         if section is None or not section.startswith("## [Unreleased]"):
+            return None
+        if common is None or any(not _blank(line) for line in common):
             return None
         if any(line.startswith("## ") for line in ours + theirs):
             return None
@@ -274,7 +295,9 @@ _NO_EDITOR = {"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"}
 def rebase_onto(repo: Path, upstream: str) -> dict:
     """Rebase HEAD onto ``upstream``, resolving routine conflicts."""
     resolved: set[str] = set()
-    proc = _git(repo, "rebase", upstream, env=_NO_EDITOR)
+    proc = _git(repo, "-c", "merge.conflictStyle=diff3", "rebase", upstream, env=_NO_EDITOR)
+    if proc.returncode != 0 and not _rebasing(repo):
+        return {"ok": False, "started": False, "files": [], "error": (proc.stderr or proc.stdout).strip()}
     for _ in range(1000):
         if not _rebasing(repo):
             if proc.returncode != 0:
@@ -288,9 +311,9 @@ def rebase_onto(repo: Path, upstream: str) -> dict:
             return _abort(repo, blocking)
         resolved.update(files)
         if _git(repo, "diff", "--cached", "--quiet").returncode == 0:
-            proc = _git(repo, "rebase", "--skip", env=_NO_EDITOR)
+            proc = _git(repo, "-c", "merge.conflictStyle=diff3", "rebase", "--skip", env=_NO_EDITOR)
         else:
-            proc = _git(repo, "rebase", "--continue", env=_NO_EDITOR)
+            proc = _git(repo, "-c", "merge.conflictStyle=diff3", "rebase", "--continue", env=_NO_EDITOR)
     return _abort(repo, [], "rebase did not finish")
 
 
@@ -311,26 +334,45 @@ def cmd_status(repo: Path) -> tuple[dict, int]:
     return result, 0 if not tracked else 1
 
 
+def _error(message: str) -> tuple[dict, int]:
+    return {"action": "error", "error": message}, 2
+
+
+def _valid_branch(repo: Path, name: str) -> bool:
+    return bool(name) and not name.startswith("-") and \
+        _git(repo, "check-ref-format", "--branch", name).returncode == 0
+
+
 def cmd_freshen(repo: Path, base: str, remote: str = "origin") -> tuple[dict, int]:
+    if _rebasing(repo):
+        return _error("a rebase is already in progress; finish or abort it first")
     branch = _out(repo, "branch", "--show-current")
+    for name in (branch, base, remote):
+        if not _valid_branch(repo, name):
+            return _error(f"not a valid branch or remote name: {name!r}")
     remote_head = _git(repo, "ls-remote", remote, f"refs/heads/{branch}").stdout.split()
     already_pushed = bool(remote_head)
+    before = _out(repo, "rev-parse", "HEAD")
+    if already_pushed:
+        _git(repo, "fetch", remote, f"refs/heads/{branch}")
+        if _git(repo, "merge-base", "--is-ancestor", remote_head[0], before).returncode != 0:
+            return _error(f"{remote}/{branch} has commits the local branch does not; "
+                          "pull or merge them before running /pr")
     lease = f"{branch}:{remote_head[0]}" if remote_head else None
-    fetched = _git(repo, "fetch", remote, base)
+    fetched = _git(repo, "fetch", remote, f"refs/heads/{base}")
     if fetched.returncode != 0:
-        return {"action": "error", "error": fetched.stderr.strip()}, 2
-    upstream = f"{remote}/{base}"
-    if _git(repo, "rev-parse", "--verify", "--quiet", upstream).returncode != 0:
-        upstream = "FETCH_HEAD"
+        return _error(fetched.stderr.strip())
+    upstream = _out(repo, "rev-parse", "FETCH_HEAD")
     behind = int(_out(repo, "rev-list", "--count", f"HEAD..{upstream}"))
-    result = {"branch": branch, "base": base, "behind": behind,
+    result = {"branch": branch, "base": base, "upstream": upstream, "behind": behind,
               "already_pushed": already_pushed, "lease": lease}
     if behind == 0:
         return dict(result, action="up_to_date"), 0
-    before = _out(repo, "rev-parse", "HEAD")
     outcome = rebase_onto(repo, upstream)
     if outcome["ok"]:
         return dict(result, action="rebased", before=before, resolved=outcome["resolved"]), 0
+    if outcome.get("started") is False:
+        return dict(result, action="error", error=outcome["error"]), 2
     result.update(action="conflict", files=outcome["files"])
     if outcome.get("error"):
         result["error"] = outcome["error"]
@@ -339,6 +381,8 @@ def cmd_freshen(repo: Path, base: str, remote: str = "origin") -> tuple[dict, in
 
 def cmd_bump(repo: Path, base_ref: str, kind_arg: str | None, apply: bool) -> tuple[dict, int]:
     kind = bump_kind(kind_arg)
+    if base_ref.startswith("-") or _git(repo, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}").returncode != 0:
+        return _error(f"base ref not found: {base_ref!r}")
     decisions = []
     for path in version_files(repo):
         branch_v = read_version(path, (repo / path).read_text(encoding="utf-8"))

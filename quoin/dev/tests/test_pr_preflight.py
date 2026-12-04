@@ -82,9 +82,10 @@ def test_untracked_files_do_not_block_but_are_listed(stale_branch):
 
 
 def test_stale_branch_rebases_and_bumps_above_base_in_one_pass(stale_branch):
+    pushed = _git(stale_branch, "rev-parse", "HEAD")
     result, code = pp.cmd_freshen(stale_branch, "main")
     assert code == 0 and result["action"] == "rebased" and result["behind"] == 1
-    assert result["already_pushed"] and result["lease"].startswith("fix:")
+    assert result["already_pushed"] and result["lease"] == f"fix:{pushed}"
     assert set(result["resolved"]) == {"CHANGELOG.md", "src/pkg/__about__.py"}
     assert (stale_branch / "other.py").exists() and "y = 2" in (stale_branch / "app.py").read_text()
     assert _git(stale_branch, "rev-list", "--count", "HEAD..origin/main") == "0"
@@ -111,11 +112,40 @@ def test_code_conflict_aborts_the_rebase_and_changes_nothing(stale_branch):
 
 
 def test_up_to_date_branch_is_left_alone(stale_branch):
-    pp.cmd_freshen(stale_branch, "main")
+    lease = pp.cmd_freshen(stale_branch, "main")[0]["lease"]
+    _git(stale_branch, "push", "-q", f"--force-with-lease={lease}", "origin", "fix")
     head = _git(stale_branch, "rev-parse", "HEAD")
     result, code = pp.cmd_freshen(stale_branch, "main")
     assert code == 0 and result["action"] == "up_to_date"
     assert _git(stale_branch, "rev-parse", "HEAD") == head
+
+
+def test_remote_commits_missing_locally_are_never_overwritten(stale_branch):
+    _git(stale_branch, "commit", "-q", "--allow-empty", "-m", "pushed from elsewhere")
+    _git(stale_branch, "push", "-q", "origin", "fix")
+    _git(stale_branch, "reset", "-q", "--hard", "HEAD~1")
+    before = _git(stale_branch, "rev-parse", "HEAD")
+    result, code = pp.cmd_freshen(stale_branch, "main")
+    assert code == 2 and result["action"] == "error" and "commits the local branch does not" in result["error"]
+    assert _git(stale_branch, "rev-parse", "HEAD") == before
+
+
+def test_changelog_deleted_on_the_base_is_a_blocking_conflict(stale_branch):
+    _git(stale_branch, "checkout", "-q", "main")
+    _git(stale_branch, "rm", "-q", "CHANGELOG.md")
+    _git(stale_branch, "commit", "-q", "-m", "drop changelog")
+    _git(stale_branch, "push", "-q", "origin", "main")
+    _git(stale_branch, "checkout", "-q", "fix")
+    result, code = pp.cmd_freshen(stale_branch, "main")
+    assert code == 3 and "CHANGELOG.md" in result["files"]
+    assert not pp._rebasing(stale_branch)
+
+
+def test_rebase_that_cannot_start_is_an_error_not_a_conflict(stale_branch):
+    _write(stale_branch, "other.py", "untracked copy\n")
+    result, code = pp.cmd_freshen(stale_branch, "main")
+    assert code == 2 and result["action"] == "error" and result["error"]
+    assert (stale_branch / "other.py").read_text() == "untracked copy\n"
 
 
 @pytest.mark.parametrize("branch, base, kind, expected", [
@@ -146,6 +176,9 @@ def test_version_conflict_with_other_changes_is_not_resolved():
     assert pp.resolve_version_conflict("pyproject.toml", text) is None
 
 
-def test_changelog_conflict_outside_unreleased_is_not_resolved():
-    text = "# Changelog\n\n## [0.1.0]\n\n<<<<<<< HEAD\n- a\n=======\n- b\n>>>>>>> fix\n"
+@pytest.mark.parametrize("text", [
+    "# Changelog\n\n## [0.1.0]\n\n<<<<<<< HEAD\n- a\n||||||| base\n=======\n- b\n>>>>>>> fix\n",
+    "## [Unreleased]\n\n<<<<<<< HEAD\n- a\n- old\n||||||| base\n- old\n=======\n- reworded\n>>>>>>> fix\n",
+])
+def test_changelog_conflicts_that_are_not_two_additions_are_not_resolved(text):
     assert pp.resolve_changelog_conflict(text) is None
