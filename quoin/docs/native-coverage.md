@@ -16,6 +16,7 @@ removal of that part.
 | Interface graph, `/discover`, discovery map, dirty and staleness markers | No project-level map | None across repositories; language-server plugins cover symbols inside one | Kept; map schema 2 with `interfaces`, generated `dependencies-map.md` and path-scoped rules | 2026-11-21 |
 | Cross-repository review (`review-cross`) | Per-repository review misses consumers | `/code-review` reviews one repository's diff | Kept; runs once after a staged change | 2026-11-21 |
 | Linked PRs (`/pr` across repositories, `link_prs.py`) | Per-repository PR flow | None for linked PRs | Kept | 2026-11-21 |
+| PR push-through (`/pushthrough`, `pushthrough.py`) | Nobody watching a ready PR | `/loop` and scheduled tasks run prompts, no PR logic | New; local loop and cloud chain (one-off runs, recurring fallback) | 2026-12-04 |
 | Worktree for a non-git project root (`worktreecreate.sh`, `workspace.py`, `run_isolation.py`) | `--worktree` needs a git repository | `WorktreeCreate` hook is the documented extension point | Kept as that hook; creates worktrees without a dispatch hint | 2026-11-21 |
 | Isolation claim (one session per checkout) | Concurrent sessions overwrite each other | None | Kept in the capture mod | 2026-11-21 |
 | Deterministic checks (`affected_tests`, `ci_mirror`, `known_red`, `verify_claims`, `branch_hygiene`, `decision_gate_guard`) | Models that skip tests or claim work they did not do | `/goal` judges only what the transcript shows | Kept; `affected_tests.py` output is the evidence in every `/goal` condition | 2026-11-21 |

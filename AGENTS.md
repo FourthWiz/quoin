@@ -61,6 +61,7 @@ User-facing workflow skills with effort levels (from `quoin/core/workflow/skills
 | `next_steps` | next-steps | low |
 | `plan` | planning | high |
 | `pr` | pr | medium |
+| `pushthrough` | pushthrough | medium |
 | `review` | review | high |
 | `review-cross` | review | high |
 | `revise` | planning | high |

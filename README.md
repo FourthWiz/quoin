@@ -310,6 +310,7 @@ After installing the Claude adapter:
 /init_workflow   one-time project bootstrap
 /run <task>      scope triage, implement, verify, local commit (+review or stages when needed)
 /pr              push the branch and open a pull request
+/pushthrough      keep a ready PR moving until approved
 ```
 
 `/run hard: <task>` runs the full discover/specify/architect/plan/critic/gate
@@ -343,6 +344,7 @@ workflow intent through natural-language phase requests and repo-local docs.
 | `/gate` | Sonnet | Automated quality checkpoint between phases; requires approval |
 | `/rollback` | Sonnet | Safely undoes an implementation phase or specific tasks |
 | `/pr` | Sonnet | Full pull-request lifecycle: optional version bump, push, create PR, wait for merge, switch branch |
+| `/pushthrough` | Sonnet | Keeps a ready PR moving: nudges reviewers, updates the branch, stops on approval |
 
 ### Session Lifecycle
 

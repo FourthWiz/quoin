@@ -156,6 +156,15 @@
       "spawn_target": false
     },
     {
+      "name": "pushthrough",
+      "phase": "pushthrough",
+      "effort": "medium",
+      "user_facing": true,
+      "claude_model": "sonnet",
+      "section_0": false,
+      "spawn_target": false
+    },
+    {
       "name": "review",
       "phase": "review",
       "effort": "high",

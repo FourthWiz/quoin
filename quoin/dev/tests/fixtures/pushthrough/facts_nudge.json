@@ -1,0 +1,24 @@
+{
+  "now": "2026-12-07T10:00:00Z",
+  "facts": {
+    "schema": 1,
+    "pr": {
+      "state": "OPEN", "is_draft": false, "review_decision": "", "merge_state": "BLOCKED",
+      "mergeable": "MERGEABLE", "head_sha": "h1", "head_ref": "feat/x", "base_ref": "main",
+      "title": "Add the thing", "url": "https://github.com/o/r/pull/7", "owner": "o", "repo": "r",
+      "number": 7, "head_pushed_at": "2026-12-06T04:00:00Z"
+    },
+    "behind_by": 0,
+    "ci": {"state": "green", "failing": [], "pending": [], "non_required_failing": [], "required_mode": "listed", "earliest_started_at": null},
+    "commits": [],
+    "stop_marker": false,
+    "gh_error": null,
+    "partial_error": []
+  },
+  "settings": {
+    "loop_id": "pt-1", "mode": "local", "channel": "slack",
+    "window": {"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "18:00", "tz": "UTC", "utc_offset_min": 0},
+    "cap": 8, "interval_min": 60, "lifetime_end": "2026-12-14T10:00:00Z"
+  },
+  "history": {"nudge_count": 0, "last_nudge_at": null, "pending_nudge": null, "ci_pending_since": null, "gh_error_streak": 0}
+}

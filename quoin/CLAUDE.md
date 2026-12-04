@@ -21,14 +21,14 @@ config lives in `$HOME/.claude-code-router/`; quoin's model defaults live in
 `$HOME/.config/quoin/models.json` — neither is deploy-tree, neither is substituted
 by the installer.
 
-This file defines the common rules and behaviors shared across all development workflow skills: `/init_workflow`, `/discover`, `/enrich`, `/specify`, `/architect`, `/plan`, `/critic`, `/revise`, `/thorough_plan` (orchestrator), `/run` (end-to-end orchestrator), `/gate`, `/implement`, `/review`, `/rollback`, `/end_of_task`, `/pr`, `/end_of_day`, `/start_of_day`, `/weekly_review`, `/cost_snapshot`, `/capture_insight`, `/next-steps`, `/triage`, and `/continue_work`.
+This file defines the common rules and behaviors shared across all development workflow skills: `/init_workflow`, `/discover`, `/enrich`, `/specify`, `/architect`, `/plan`, `/critic`, `/revise`, `/thorough_plan` (orchestrator), `/run` (end-to-end orchestrator), `/gate`, `/implement`, `/review`, `/rollback`, `/end_of_task`, `/pr`, `/pushthrough`, `/end_of_day`, `/start_of_day`, `/weekly_review`, `/cost_snapshot`, `/capture_insight`, `/next-steps`, `/triage`, and `/continue_work`.
 
 Portability: shared workflow semantics are in `quoin/core/workflow/` (`rules.md`, `task-layout.md`, `session-state.md`, `cost-ledger.md`, `handoff-format.md`, `handoff-format-reference.md` — handoff envelope). This file stays the active Claude Code runtime rules file (installed by `bash quoin/install.sh`), not generated. OpenCode release: `quoin/adapters/opencode/release-acceptance.md`.
 
 ## Working Rules
 
 ### Git & PR Safety
-- **Never push to remote or create PRs outside of `/end_of_task` and `/pr`.** During implementation and review, only commit locally. Push happens as part of `/end_of_task` (which requires `/review` first). PR creation is handled by `/pr`, invoked explicitly by the user after `/end_of_task`. PR creation is always a separate explicit user action — never auto-create PRs.
+- **Never push to remote or create PRs outside of `/end_of_task` and `/pr`.** During implementation and review, only commit locally. Push happens as part of `/end_of_task` (which requires `/review` first). PR creation is handled by `/pr`, invoked explicitly by the user after `/end_of_task`. PR creation is always a separate explicit user action — never auto-create PRs. Exception: a `/pushthrough` pass may update the PR branch through GitHub's server-side update-branch API, nothing else.
 - **Use `/pr` to create pull requests.** After `/end_of_task` finalizes and pushes the branch, invoke `/pr` to create the PR (with optional version bump), wait for merge, and switch to the merge target branch.
 - **Always start each new task on a fresh branch.** Commit current work, switch to main, fetch latest, then create the new branch. This is now ENFORCED, not just advisory: `/implement` runs a branch-hygiene precheck at dispatch entry (prompts if on a protected branch), `/gate` FAILS if task commits land on a protected branch (commits ahead of upstream on main/master), and `/review` flags it as a diff-independent backstop. See `branch_hygiene.py`.
 
@@ -112,7 +112,7 @@ Variations: (a) Small tasks skip `/architect` and the critic loop — `/thorough
 
 ### Explicit-command rule
 
-**CRITICAL RULE: `/implement` and `/end_of_task` require explicit user commands.** No skill may auto-invoke either. After `/thorough_plan` converges, the workflow STOPS and waits for `/implement`. After `/review` approves and the gate passes, the workflow STOPS and waits for `/end_of_task`. The user must consciously decide to start writing code AND to ship it.
+**CRITICAL RULE: `/implement` and `/end_of_task` require explicit user commands.** No skill may auto-invoke either. After `/thorough_plan` converges, the workflow STOPS and waits for `/implement`. After `/review` approves and the gate passes, the workflow STOPS and waits for `/end_of_task`. The user must consciously decide to start writing code AND to ship it. `/pushthrough` is user-invoked only: no skill, hook or pipeline may start it.
 
 **Exception: `/run_hard` (incl. `--autonomous`).** May invoke `/implement`/`/end_of_task` for the user. Light `/run` implements and commits locally itself and never pushes — see `autonomous-mode.md`. Stage 2 adds a `quoin run --autonomous <task>` supervisor that relaunches fresh sessions across context windows.
 
@@ -347,6 +347,7 @@ The full catalog of always-English Tier-1 files (hand-edited, contract-approval,
 | /rollback | Sonnet | Safe undo of implementation phases |
 | /end_of_task | Sonnet | Commit, push branch, lessons, mark complete |
 | /pr | Sonnet | Procedural automation: version bump detection, PR creation, post-merge cleanup |
+| /pushthrough | Sonnet | Keeps a ready PR moving: nudges reviewers, updates the branch, stops on goal |
 | /end_of_day | Sonnet | Session state capture, insight deduplication, and lessons-learned consolidation |
 | /sleep | Sonnet | Promote/forget judgment for lessons-learned (IVG-263) |
 | /init_workflow | Opus | Project bootstrap, /discover invocation, structure creation |
