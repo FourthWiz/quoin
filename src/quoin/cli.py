@@ -373,6 +373,13 @@ def _cmd_claude_install(args: argparse.Namespace) -> int:
         print(f"quoin: plugin install failed: {exc}", file=sys.stderr)
         return 1
     print(f"Plugin {installer.PLUGIN_ID}: {action}ed at {plugin_scope} scope")
+    retired, problems = installer.retire_legacy_plugin(
+        dest_root / "settings.json", scope=plugin_scope, cwd=project_dir
+    )
+    if retired:
+        print(f"Removed the plugin's earlier id: {', '.join(retired)}")
+    for problem in problems:
+        print(f"quoin: warning: {problem}", file=sys.stderr)
 
     cleanup = installer.remove_legacy_deployment(dest_root, claude_md_path)
     if cleanup.removed_files or cleanup.removed_hook_stanzas or cleanup.removed_rules_block:
@@ -400,7 +407,7 @@ def _cmd_claude_install(args: argparse.Namespace) -> int:
                 print(f"quoin: warning: the {name} add-on did not install; retry with 'quoin addons install {name}'",
                       file=sys.stderr)
 
-    print("Restart Claude Code to load the plugin; its skills are named /quoin:<skill>.")
+    print("Restart Claude Code to load the plugin; its skills are named /q:<skill>.")
     return 0
 
 
@@ -532,6 +539,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
         if not enabled:
             errors.append(f"plugin {installer.PLUGIN_ID} is disabled; run 'claude plugin enable {installer.PLUGIN_ID}'")
+    if shutil.which("claude"):
+        for old in installer.legacy_plugin_entries(project_dir):
+            old_id, old_scope = old.get("id"), old.get("scope")
+            print(f"  ⚠ the plugin's earlier id {old_id} is still installed at {old_scope} scope")
+            warnings.append(
+                f"{old_id} is still installed at {old_scope} scope; 'quoin install' replaces it "
+                f"with {installer.PLUGIN_ID}, or run 'claude plugin uninstall {old_id} --scope {old_scope}'"
+            )
 
     stage_dir = installer.default_stage_dir()
     staged = (stage_dir / ".claude-plugin" / "plugin.json").is_file()

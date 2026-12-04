@@ -87,7 +87,7 @@ Common use cases: reviewing a terse critic response; reading a compressed cache 
 `quoin install` (or `bash quoin/install.sh` from a checkout) installs the quoin
 Claude Code plugin at user scope, so it loads in every session, including
 sessions started inside a repository below a multi-repo project folder. Skills
-are named `/quoin:<skill>`. Restart Claude Code after an install or update.
+are named `/q:<skill>`. Restart Claude Code after an install or update.
 
 `--scope project` (or `--scope project:/path`) enables the plugin for one
 project folder instead. It then loads only in sessions started in that folder,
@@ -107,7 +107,7 @@ Every session keeps its own record without a skill being invoked:
 - An edit on `main` or outside a repository keeps a provisional journal under
   `.workflow_artifacts/.capture/`, deleted after seven days, and turns into a task
   when a branch is created.
-- `/quoin-task <name>` records the session as a task now; `/quoin-skip` turns the
+- `/q-task <name>` records the session as a task now; `/q-skip` turns the
   record off for the session.
 - The journal also holds decisions: `- <time> [session] decision: <chosen> over
   <rejected> — <reason>`. The harvest writes the ones it finds in a session;
@@ -142,7 +142,7 @@ transcript at the next session start on a small model. Lessons land in today's
 `.workflow_artifacts/memory/daily/insights-<date>.md`, skipping any already in
 `lessons-learned.md` or that day's file, where the daily aggregation pass
 scores them. Instruction edits land in `.workflow_artifacts/memory/inbox.md`
-and take effect only when you accept them: `/quoin-inbox` opens a pane where
+and take effect only when you accept them: `/q-inbox` opens a pane where
 `a` accepts (appending to the named instruction file) and `x` rejects.
 
 Once a day, at the first session start, the plugin deletes this project's
@@ -156,7 +156,7 @@ age.
 A task follows its PRs. `gh pr create` records the PR and moves the task to
 review once every repository it touched has one; at session start the plugin
 checks, in the background, whether those PRs have merged and archives the task
-and releases its claims. `/quoin-done` closes a task that ends without a PR,
+and releases its claims. `/q-done` closes a task that ends without a PR,
 and a task with no PR and no activity for seven days shows as stale. Each
 `git commit` also runs the discovery check that marks the project map out of
 date when the structure changed.
@@ -184,10 +184,10 @@ A change that spans repositories runs as a staged `/run` (route r2). Its stage
 list comes from the interface graph (`impact.py --plan`): the repositories the
 task changes plus the consumers of the interfaces they provide, providers
 first, all on one branch name. Stages that hit an r1 signal get their own
-review; after the last stage, `/quoin:review-cross` reviews the whole change
+review; after the last stage, `/q:review-cross` reviews the whole change
 once, focused on consumers of changed interfaces, and writes findings by
 `repo/path:line` with a fix for each. `/pr` then opens one PR per repository
-and links them to each other. `/quoin:review-cross <branch>` also works by
+and links them to each other. `/q:review-cross <branch>` also works by
 hand on any branch that exists in several repositories.
 
 ### Unattended runs
@@ -201,8 +201,8 @@ stage) and `--dry-run` are available; each session is logged to
 `goal-run.log` in the task folder. A stage left unfinished stops the run
 (exit 1). Rerunning continues at the first unfinished stage.
 
-From inside a session, `/quoin:run-unattended <task>` starts the same run in
-the background and returns at once, and the staged `/quoin:run` offers it when
+From inside a session, `/q:run-unattended <task>` starts the same run in
+the background and returns at once, and the staged `/q:run` offers it when
 you confirm a stage plan (recommended for three or more stages). Sessions it
 starts share the checkout the launching session handed over rather than moving
 to a worktree, and commit on the plan's `Branch:`.

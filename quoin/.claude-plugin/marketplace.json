@@ -6,7 +6,7 @@
   "description": "Quoin workflow plugin, installed by `quoin install`.",
   "plugins": [
     {
-      "name": "quoin",
+      "name": "q",
       "source": "./",
       "description": "Quoin workflow plugin for Claude Code"
     }

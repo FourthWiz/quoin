@@ -83,7 +83,7 @@ Hosts must ignore component types and extension namespaces they do not implement
 
 ### Claude Code plugins
 
-A Claude Code plugin has an optional `.claude-plugin/plugin.json` and components at the plugin root: `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json`, `.lsp.json`, `bin/`, `settings.json` and others. The manifest is open-ended. It supports `userConfig` prompts, `dependencies`, inline `commands` with a `model` field, and hook files. Components are namespaced under the plugin name, so a skill `plan` in plugin `quoin` is invoked as `/quoin:plan`. `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PROJECT_DIR}` expand in hook commands, MCP configs and skill bodies. They are not exported to commands run through the Bash tool. Marketplaces are JSON catalogs, and `claude plugin validate` is the authoritative check.
+A Claude Code plugin has an optional `.claude-plugin/plugin.json` and components at the plugin root: `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json`, `.lsp.json`, `bin/`, `settings.json` and others. The manifest is open-ended. It supports `userConfig` prompts, `dependencies`, inline `commands` with a `model` field, and hook files. Components are namespaced under the plugin name, so a skill `plan` in plugin `q` is invoked as `/q:plan`. `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PROJECT_DIR}` expand in hook commands, MCP configs and skill bodies. They are not exported to commands run through the Bash tool. Marketplaces are JSON catalogs, and `claude plugin validate` is the authoritative check.
 
 A Claude plugin cannot be an Agent Plugins package as-is. The closed 1.0 schema rejects Claude fields such as `userConfig`. One plugin directory can still carry both manifests side by side, with a shared `skills/` tree.
 
@@ -171,7 +171,7 @@ metadata:
 ---
 ```
 
-`quoin-tier` is an abstract cost tier (`light`, `standard`, `deep`) derived from `skills.json`. It replaces Claude model names in portable output. Each overlay maps the tier to a native setting: Claude `model:` or `effort:`, an OpenCode role profile, a Codex subagent `model_reasoning_effort`, or a Gemini subagent `model`. Descriptions are rewritten for implicit activation ("Use when ..."). They drop the "/plan" trigger phrases, because invocation syntax differs by runtime (`/quoin:plan`, `$quoin-plan`, `/quoin-plan`).
+`quoin-tier` is an abstract cost tier (`light`, `standard`, `deep`) derived from `skills.json`. It replaces Claude model names in portable output. Each overlay maps the tier to a native setting: Claude `model:` or `effort:`, an OpenCode role profile, a Codex subagent `model_reasoning_effort`, or a Gemini subagent `model`. Descriptions are rewritten for implicit activation ("Use when ..."). They drop the "/plan" trigger phrases, because invocation syntax differs by runtime (`/q:plan`, `$quoin-plan`, `/quoin-plan`).
 
 ### Body content
 
@@ -194,7 +194,7 @@ Portable scripts stay limited to what `runtime-portability.md` already calls por
 
 | Runtime | Native mechanism | What Quoin ships | Model-tier dispatch | Hooks | Subagents | Slash commands |
 |---|---|---|---|---|---|---|
-| Claude Code | `.claude-plugin/plugin.json` plugin, or the current `~/.claude/skills` install | Claude overlay skills (§0, preambles), hooks, agents | Native `model:`/`effort:` frontmatter; §0 kept until plugin parity is shown | Plugin `hooks/hooks.json` can replace `settings.json` wiring | Agent tool; plugin `agents/` | Every skill, namespaced `/quoin:<name>` under a plugin |
+| Claude Code | `.claude-plugin/plugin.json` plugin, or the current `~/.claude/skills` install | Claude overlay skills (§0, preambles), hooks, agents | Native `model:`/`effort:` frontmatter; §0 kept until plugin parity is shown | Plugin `hooks/hooks.json` can replace `settings.json` wiring | Agent tool; plugin `agents/` | Every skill, namespaced `/q:<name>` under a plugin |
 | Codex | Agent Plugins `plugin.json` + `extensions.com.openai`; `.agents/skills`; `AGENTS.md` | Portable bundle, `com.openai` interface data, generated `AGENTS.md` | No per-skill model; `quoin-tier` maps to custom-agent TOML `model_reasoning_effort` | Supported, but plugin hooks only for manually installed desktop plugins; ship none at first | Custom agents in `.codex/agents/*.toml` (generated later, optional) | `$quoin-plan` mention or `/skills`; no custom command files |
 | Gemini CLI | `gemini-extension.json` extension | Same `skills/` tree, `GEMINI.md` context, `commands/*.toml` for user-facing skills | Subagent `model:` only; skills run on the session model | Extension `hooks/hooks.json`; session-history parity unverified | `agents/*.md` (preview) | TOML commands, namespaced by folder |
 | OpenCode | `.agents/skills` or `.opencode/skills`, `.opencode/agents`, `.opencode/commands`, JS plugin | Bundle skills, plus generated role agents and commands (existing adapter) | Per-role `model` in agent frontmatter, resolved from profiles | JS plugin events (`session.*`, `tool.execute.*`, compaction) | Task tool, `mode: subagent` | Command Markdown files |
@@ -216,7 +216,7 @@ Portable scripts stay limited to what `runtime-portability.md` already calls por
 
 **Phase 2: wrap the bundle as an Agent Plugins package.** Add the closed `plugin.json` and an `extensions.com.openai.interface` block, and publish a repo-level `.agents/plugins/marketplace.json` entry. This becomes the supported Codex install path and replaces the plan for a bespoke Codex installer. Revise `runtime-portability.md` to record that Codex's extension point is now verified. Expand coverage to the planning and review skills (`plan`, `critic`, `review`, `gate`), with delegation stated as contracts.
 
-**Phase 3: thin native overlays.** Generate `gemini-extension.json`, `GEMINI.md` and TOML commands for user-facing skills. Change the OpenCode installer to take skills from the bundle instead of its own templates, keeping its roles, profiles and commands. Prototype a Claude plugin (`.claude-plugin/plugin.json`) that points at a Claude-overlay skills tree and declares hooks through `hooks/hooks.json`. Then compare it with `install.sh` on behavior, namespacing (`/quoin:plan` versus `/plan`) and `${CLAUDE_PLUGIN_ROOT}` path handling. Do not switch the Claude default until that comparison passes.
+**Phase 3: thin native overlays.** Generate `gemini-extension.json`, `GEMINI.md` and TOML commands for user-facing skills. Change the OpenCode installer to take skills from the bundle instead of its own templates, keeping its roles, profiles and commands. Prototype a Claude plugin (`.claude-plugin/plugin.json`) that points at a Claude-overlay skills tree and declares hooks through `hooks/hooks.json`. Then compare it with `install.sh` on behavior, namespacing (`/q:plan` versus `/plan`) and `${CLAUDE_PLUGIN_ROOT}` path handling. Do not switch the Claude default until that comparison passes.
 
 **Phase 4 (optional): MCP helper server.** Expose the portable helpers as MCP tools through `mcp.json` to remove the per-skill script copies on hosts that support MCP. Consider MCP prompts only for clients without skill support.
 

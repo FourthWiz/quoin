@@ -144,6 +144,13 @@ def test_claude_md_candidate_waits_in_the_inbox(proj):
     assert not (proj / "CLAUDE.md").exists()
 
 
+
+def test_an_inbox_from_before_the_rename_gets_the_new_command_name(proj):
+    old_header = hv.INBOX_HEADER.replace("/q-inbox", "/quoin-inbox")
+    (proj / ".workflow_artifacts" / "memory" / "inbox.md").write_text(old_header)
+    hv.add(str(proj), "s1", "feat/pay", "compaction", RULE, now=DAY1)
+    assert "/q-inbox." in _inbox(proj) and "/quoin-inbox" not in _inbox(proj)
+    assert [e["target"] for e in hv.list_entries(str(proj))] == ["CLAUDE.md"]
 LEGACY_LESSON = """# Inbox
 
 ## 1 · pending · lesson

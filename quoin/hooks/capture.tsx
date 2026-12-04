@@ -9,8 +9,8 @@ import type { InboxEntry } from '../types'
 // module marks its sessions so those hooks stand aside.
 //
 // Record: opens the task record on the first edit, journals each main-loop
-// turn, names the task with one small-model call, and adds /quoin-task,
-// /quoin-skip and /quoin-done.
+// turn, names the task with one small-model call, and adds /q-task,
+// /q-skip and /q-done.
 //
 // Claim: before an edit lands in a working tree this session has not claimed,
 // it claims the tree. When another live session holds it, the person chooses
@@ -21,7 +21,7 @@ import type { InboxEntry } from '../types'
 // Harvest: one question for lessons and instruction edits, forked over the
 // conversation at compaction and after a PR is opened, and asked of the
 // transcripts of earlier sessions that ended without it at session start, on a
-// small model. Answers land in the inbox; /quoin-inbox accepts or rejects them.
+// small model. Answers land in the inbox; /q-inbox accepts or rejects them.
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 const NAME_PROMPT =
@@ -74,10 +74,10 @@ async function worktreeName($: EngineInterface, claim: Claim): Promise<string> {
   return `${base || 'session'}-${session.slice(0, 6)}`.slice(-64)
 }
 
-const INBOX_PANE = 'quoin-inbox'
-const inbox = atom({ plugin: 'quoin', key: 'inbox' } as const, [] as InboxEntry[])
-const inboxPick = atom({ plugin: 'quoin', key: 'inboxPick' } as const, null as number | null)
-const inboxNote = atom({ plugin: 'quoin', key: 'inboxNote' } as const, null as string | null)
+const INBOX_PANE = 'q-inbox'
+const inbox = atom({ plugin: 'q', key: 'inbox' } as const, [] as InboxEntry[])
+const inboxPick = atom({ plugin: 'q', key: 'inboxPick' } as const, null as number | null)
+const inboxNote = atom({ plugin: 'q', key: 'inboxNote' } as const, null as string | null)
 
 type Harvested = { added?: number[]; daily?: number; decisions?: number } | null
 
@@ -89,7 +89,7 @@ function harvestNote(daily: number, inbox: number, from: string, decisions = 0):
   if (decisions) parts.push(`${decisions} decision(s) to the task journal`)
   if (inbox) parts.push(`${inbox} new inbox candidate(s)`)
   if (!parts.length) return null
-  return `quoin: ${parts.join(', ')}${from}${inbox ? '; /quoin-inbox to review' : ''}`
+  return `quoin: ${parts.join(', ')}${from}${inbox ? '; /q-inbox to review' : ''}`
 }
 
 async function harvest($: EngineInterface, args: string[], stdin = ''): Promise<unknown> {
@@ -235,17 +235,17 @@ export const register: Register = on => {
     interactive = e.isInteractive
     await pickPython($)
     await markSession($)
-    await $.command.register({ name: 'quoin-task', description: 'Record this session as a quoin task: /quoin-task <name>' })
-    await $.command.register({ name: 'quoin-skip', description: 'Turn off the quoin task record for this session' })
-    await $.command.register({ name: 'quoin-done', description: 'Close this session\'s quoin task without a PR' })
-    await $.command.register({ name: 'quoin-inbox', description: 'Review harvested lessons and instruction edits' })
+    await $.command.register({ name: 'q-task', description: 'Record this session as a quoin task: /q-task <name>' })
+    await $.command.register({ name: 'q-skip', description: 'Turn off the quoin task record for this session' })
+    await $.command.register({ name: 'q-done', description: 'Close this session\'s quoin task without a PR' })
+    await $.command.register({ name: 'q-inbox', description: 'Review harvested lessons and instruction edits' })
     $.clock.after(0, () => {
       void deferredHarvest($).catch(() => undefined)
     })
     return started
   })
 
-  on('command.run', { command: 'quoin-done' }, async $ => {
+  on('command.run', { command: 'q-done' }, async $ => {
     const session = await $.session.id()
     const cwd = await $.session.cwd()
     const result = await $.process.run([python, script($), 'done', '--cwd', cwd, '--session', session], { timeoutMs: 15000 })
@@ -258,7 +258,7 @@ export const register: Register = on => {
     return { text: closed.name ? `Closed task "${closed.name}".` : 'No task to close for this session.' }
   })
 
-  on('command.run', { command: 'quoin-inbox' }, async $ => {
+  on('command.run', { command: 'q-inbox' }, async $ => {
     await update($, inboxNote, () => null)
     await loadInbox($, null)
     await $.ui.open({ id: INBOX_PANE, title: 'Quoin inbox', focus: true, closeOnEscape: true })
@@ -312,14 +312,14 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'quoin-task' }, async ($, e) => {
+  on('command.run', { command: 'q-task' }, async ($, e) => {
     const all = await prompts($)
     const state = await record($, ['task', '--name', e.args.trim()], { first_request: all[0] ?? '' })
     opened = true
     return { text: state?.name ? `Recording this session as task "${state.name}".` : 'Could not open the task record.' }
   })
 
-  on('command.run', { command: 'quoin-skip' }, async $ => {
+  on('command.run', { command: 'q-skip' }, async $ => {
     await record($, ['skip'])
     return { text: 'Task record off for this session.' }
   })

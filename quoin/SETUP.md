@@ -8,7 +8,7 @@
 pip install quoin && quoin install     # or, from a checkout: bash /path/to/quoin/install.sh
 ```
 
-Installs the quoin Claude Code plugin at user scope. Skills are named `/quoin:<skill>`, and the short workflow rules reach every session through the plugin's SessionStart hook. Safe to re-run — it updates the plugin in place. Restart Claude Code afterwards.
+Installs the quoin Claude Code plugin at user scope. Skills are named `/q:<skill>`, and the short workflow rules reach every session through the plugin's SessionStart hook. Safe to re-run — it updates the plugin in place. Restart Claude Code afterwards.
 
 ### Step 2 — Project setup (once per project, no bash needed)
 
@@ -26,7 +26,7 @@ claude
 
 **`quoin install` — user-level, run once per machine:**
 1. **Stages the plugin** — copies its skills, hooks, scripts and memory guides to `~/.local/share/quoin/plugin/`
-2. **Installs it** — registers that folder as the `quoin` marketplace and installs or updates `quoin@quoin` with the `claude` CLI
+2. **Installs it** — registers that folder as the `quoin` marketplace and installs or updates `q@quoin` with the `claude` CLI (replacing `quoin@quoin` from releases before the rename)
 3. **Removes an earlier install** — the files a pre-plugin `install.sh` copied into `~/.claude` (unless edited), its hook stanzas and its rules block in `~/.claude/CLAUDE.md` (your own lines stay)
 
 **`/init_workflow` — run once per project inside Claude:**
@@ -50,7 +50,7 @@ claude
 
 ```bash
 claude plugin marketplace add /path/to/quoin/quoin --scope user
-claude plugin install quoin@quoin --scope user
+claude plugin install q@quoin --scope user
 ```
 
 This loads the plugin straight from the checkout's `quoin/` folder (tests and benchmarks included, so the plugin cache is larger than a staged install).
@@ -138,7 +138,7 @@ claude
 
 ## Troubleshooting
 
-**Skills not recognized:** run `quoin doctor`; it checks that `quoin@quoin` is installed and enabled. `claude plugin list` shows the same. Re-run `quoin install` and restart Claude Code.
+**Skills not recognized:** run `quoin doctor`; it checks that `q@quoin` is installed and enabled. `claude plugin list` shows the same. Re-run `quoin install` and restart Claude Code.
 
 **Claude doesn't follow workflow rules:** the rules come from the plugin's SessionStart hook; check that the plugin is enabled (`claude plugin list`) and restart the session.
 

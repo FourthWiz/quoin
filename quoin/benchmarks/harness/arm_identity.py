@@ -35,8 +35,8 @@ _PLAIN_FORBIDDEN_ENTRIES = ("skills", "commands", "agents", "plugins", "hooks", 
 
 
 # A plugin-era tree installs quoin as a Claude Code plugin; the CLI lists its
-# skills under the plugin's namespace, e.g. `quoin:run`.
-PLUGIN_SKILL_PREFIX = "quoin:"
+# skills under the plugin's namespace, e.g. `q:run`. The name comes from the
+# arm's own installer, since older trees named the plugin `quoin`.
 PLUGIN_SKILLS_DIR = Path("quoin") / "adapters" / "claude" / "skills"
 
 
@@ -70,13 +70,23 @@ def canonical_skills(arm_root: Path) -> tuple:
     if installer is None:
         return ()
     if is_plugin_installer(installer):
-        return tuple(PLUGIN_SKILL_PREFIX + name for name in plugin_skill_dirs(arm_root))
+        prefix = str(installer.PLUGIN_ID).split("@", 1)[0] + ":"
+        return tuple(prefix + name for name in plugin_skill_dirs(arm_root))
     return tuple(getattr(installer, "CANONICAL_SKILLS", ()))
+
+
+def plugin_namespace(canonical: Iterable[str]) -> Optional[str]:
+    """The plugin name the canonical skills are namespaced under, or None."""
+    for name in canonical:
+        head, sep, _ = str(name).partition(":")
+        if sep and head:
+            return head
+    return None
 
 
 def uses_plugin_skills(canonical: Iterable[str]) -> bool:
     """True when the canonical names are namespaced plugin skills."""
-    return any(str(name).startswith(PLUGIN_SKILL_PREFIX) for name in canonical)
+    return plugin_namespace(canonical) is not None
 
 
 @dataclass(frozen=True)
@@ -490,8 +500,8 @@ class InitIdentityCheck:
             rec["missing_names"] = missing
             if missing:
                 return self._trip(f"canonical-skills-absent:{','.join(missing)}")
-            if uses_plugin_skills(ident.canonical):
-                plugin_name = PLUGIN_SKILL_PREFIX.rstrip(":")
+            plugin_name = plugin_namespace(ident.canonical)
+            if plugin_name is not None:
                 for plugin in plugins:
                     if _is_builtin_plugin(plugin):
                         continue

@@ -14,7 +14,7 @@ export type InboxEntry = {
 
 declare module 'claude-code' {
   interface PluginState {
-    quoin: {
+    q: {
       inbox: InboxEntry[]
       inboxPick: number | null
       inboxNote: string | null
