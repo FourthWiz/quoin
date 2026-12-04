@@ -4,6 +4,10 @@ All notable changes to Quoin are documented here. Format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- **The benchmark judge no longer fails a fix because the agent wrote a hidden test file** (v0.109.1). When an agent's patch created a file that SWE-bench's hidden test patch also adds (a test fixture or a new test module), `git apply` rejected the whole test patch, the hidden tests never ran and the row was judged a fail whatever the fix. The Verified judge now drops, before evaluation, every part of the agent's patch that touches a file of the instance's test patch, read through the pinned swebench install, and records the dropped files in `judge.json`; edits to existing test files were already replaced by the evaluation, so only the colliding new files change a verdict. When the test patch cannot be read the patch is judged unchanged and the row says so. `run_benchmark.py --judge-only --rejudge-test-overlap` re-judges already-final rows whose patch created such a file. Two sphinx tasks of the cross-task memory suite failed this way on the quoin arm in every run, and one large tiered task on the plain arm.
+
 ### Changed
 
 - **The plugin is now named `q`** (v0.109.0). Skills are typed `/q:run`, `/q:pr`, `/q:review-cross` and so on instead of `/quoin:<skill>`, and the capture mod's commands are `/q-task`, `/q-skip`, `/q-done` and `/q-inbox`. Only the plugin's name changed: the project, the `quoin` CLI, the Python package and the `quoin` marketplace keep theirs, so the install id is `q@quoin`. `quoin install` installs `q@quoin`, then uninstalls `quoin@quoin` at the same scope and drops it from `enabledPlugins`, with no manual step; `quoin doctor` checks `q@quoin` and warns while `quoin@quoin` is still installed. Task records, the inbox and the rest of the state under `.workflow_artifacts/` are keyed by project, not by plugin, so they are found as before. The benchmark harness reads each arm's plugin name from that arm's installer, so arms from before the rename still run as `/quoin:run`.

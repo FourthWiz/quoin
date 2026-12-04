@@ -12,6 +12,7 @@ from quoin.benchmarks.harness import judge
 from quoin.benchmarks.harness.judge import (
     SWEBENCH_PINNED_VERSION, VERIFIED_DATASET, JudgeResult, _hf_cached_revisions,
     build_verified_command, judge_swebench_verified, judge_task, parse_verified_report,
+    strip_hidden_test_files,
 )
 
 SID = "django__django-11119"
@@ -32,13 +33,19 @@ def _report(resolved=(), unresolved=(), empty=(), error=(), incomplete=()):
 class Runner:
     """Stub for subprocess.run: answers the version probe, then writes a report into cwd."""
 
-    def __init__(self, report=None, version=SWEBENCH_PINNED_VERSION, probe_rc=0, raises=None):
+    def __init__(self, report=None, version=SWEBENCH_PINNED_VERSION, probe_rc=0, raises=None,
+                 test_patch=None):
         self.report, self.version, self.probe_rc, self.raises = report, version, probe_rc, raises
+        self.test_patch = test_patch
         self.calls = []
         self.sent = None
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw))
+        if cmd[1] == "-c" and "load_swebench_dataset" in cmd[2]:
+            if self.test_patch is None:
+                return subprocess.CompletedProcess(cmd, 1, "", "no dataset")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(self.test_patch) + "\n", "")
         if cmd[1] == "-c":
             return subprocess.CompletedProcess(cmd, self.probe_rc, f"{self.version}\n", "")
         if self.raises:
@@ -268,7 +275,7 @@ def test_judge_json_extra_records_the_emulation(tmp_path):
     assert result.verdict == "pass"
     assert result.extra["emulated"] is True
     assert result.extra["forced_arch"] == "x86_64" and result.extra["pull_platform"] == "linux/amd64"
-    assert runner.calls[1][0][1] == str(judge.SHIM_PATH)
+    assert runner.calls[-1][0][1] == str(judge.SHIM_PATH)
     plain = _judge(tmp_path, Runner(report=_report(resolved=[SID])))
     assert "emulated" not in plain.extra
 
@@ -365,7 +372,78 @@ def test_emulation_branches_reach_the_command_through_judge_pending_rows(
         runs, "r1", [SPEC], emulate_x86=judge.emulation_active(flag, machine),
     )
     assert rows and rows[0]["verdict"] == "pass"
-    eval_cmd = stub.calls[1][0]
+    eval_cmd = next(c for c, _ in stub.calls if c[1] != "-c")
     assert (eval_cmd[1] == str(judge.SHIM_PATH)) is expect_shim
     if not expect_shim:
         assert eval_cmd[1:3] == ["-m", "swebench.harness.run_evaluation"]
+
+
+TEST_PATCH = (
+    "diff --git a/tests/roots/conf.py b/tests/roots/conf.py\nnew file mode 100644\n"
+    "--- /dev/null\n+++ b/tests/roots/conf.py\n@@ -0,0 +1 @@\n+x = 1\n"
+    "diff --git a/tests/test_f.py b/tests/test_f.py\n--- a/tests/test_f.py\n+++ b/tests/test_f.py\n"
+    "@@ -1 +1,2 @@\n ctx\n+def test_new(): pass\n"
+)
+FIX = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n"
+AGENT_FIXTURE = (
+    "diff --git a/tests/roots/conf.py b/tests/roots/conf.py\nnew file mode 100644\n"
+    "--- /dev/null\n+++ b/tests/roots/conf.py\n@@ -0,0 +1 @@\n+x = 2\n"
+)
+
+
+@pytest.fixture(autouse=True)
+def _clear_hidden_test_cache():
+    judge._hidden_test_paths_cache.clear()
+    yield
+    judge._hidden_test_paths_cache.clear()
+
+
+def test_strip_drops_only_sections_touching_hidden_test_files():
+    kept, dropped = strip_hidden_test_files(FIX + AGENT_FIXTURE, frozenset({"tests/roots/conf.py"}))
+    assert kept == FIX and dropped == ["tests/roots/conf.py"]
+    assert strip_hidden_test_files(FIX, frozenset({"tests/roots/conf.py"})) == (FIX, [])
+
+
+def test_agent_edits_to_hidden_test_files_are_not_sent_to_the_evaluation(tmp_path):
+    r = Runner(report=_report(resolved=[SID]), test_patch=TEST_PATCH)
+    out = _judge(tmp_path, r, data=(FIX + AGENT_FIXTURE).encode())
+    assert out.verdict == "pass"
+    assert r.sent == FIX
+    assert out.extra["dropped_hidden_test_files"] == ["tests/roots/conf.py"]
+
+
+def test_a_patch_of_only_hidden_test_files_fails_without_evaluation(tmp_path):
+    r = Runner(report=_report(resolved=[SID]), test_patch=TEST_PATCH)
+    out = _judge(tmp_path, r, data=AGENT_FIXTURE.encode())
+    assert (out.verdict, out.extra["judge_final"]) == ("fail", True)
+    assert r.sent is None
+
+
+def test_unreadable_test_patch_judges_the_patch_unchanged(tmp_path):
+    r = Runner(report=_report(resolved=[SID]))
+    out = _judge(tmp_path, r, data=(FIX + AGENT_FIXTURE).encode())
+    assert out.extra["hidden_test_overlap"] == "unchecked"
+    assert r.sent == FIX + AGENT_FIXTURE
+
+
+def test_rejudge_test_overlap_reopens_only_final_rows_that_create_hidden_test_files(tmp_path, monkeypatch):
+    from quoin.benchmarks.harness import runner as runner_mod
+    from quoin.benchmarks.harness.result_writer import write_judge_json
+
+    runs = _pending_run(tmp_path)
+    t_dir = runs / "r1" / "simple-claude" / SPEC["id"]
+    write_judge_json(t_dir, SPEC["id"], SPEC["source"], "fail", "x", 1.0, {"judge_final": True})
+    judged = []
+    fake = lambda task_id, *a, **k: judged.append(task_id) or JudgeResult(
+        task_id, "swebench_verified", "pass", "x", 0.0, {"judge_final": True})
+    monkeypatch.setattr(runner_mod, "hidden_test_paths", lambda sid: frozenset({"tests/roots/conf.py"}))
+
+    edit = "diff --git a/tests/roots/conf.py b/tests/roots/conf.py\n--- a/tests/roots/conf.py\n"
+    for patch in (FIX, FIX + edit):
+        (t_dir / "diff.patch").write_text(patch)
+        assert runner_mod.judge_pending_rows(
+            runs, "r1", [SPEC], judge=fake, rejudge_test_overlap=True) == []
+    (t_dir / "diff.patch").write_text(FIX + AGENT_FIXTURE)
+    assert runner_mod.judge_pending_rows(runs, "r1", [SPEC], judge=fake) == []
+    rows = runner_mod.judge_pending_rows(runs, "r1", [SPEC], judge=fake, rejudge_test_overlap=True)
+    assert [r["verdict"] for r in rows] == ["pass"] and judged == [SPEC["id"]]
