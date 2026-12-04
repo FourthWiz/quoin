@@ -172,6 +172,12 @@ class FakeClient:
         self.existing_comment = None
         self.bodies = []
         self.pending = None
+        self.comments = []
+        self.list_error = None
+        self.login = "me"
+        self.viewer = "me"
+        self.viewer_error = False
+        self.next_id = 900
 
     def _name(self, name, *args):
         self.log.append((name,) + args)
@@ -218,10 +224,29 @@ class FakeClient:
             err = self.upsert_errors.pop(0)
             if err:
                 raise pt.GhError("comment write failed")
-        return comment_id or self.comment_id
+        written = comment_id or self.comment_id
+        for comment in self.comments:
+            if comment.get("id") == written:
+                comment["body"] = body
+                break
+        else:
+            self.comments.append({"id": written, "user": {"login": self.login}, "body": body})
+        return written
+
+    def list_issue_comments(self, owner, repo, number):
+        import pushthrough as pt
+
+        self._name("list_issue_comments")
+        if self.list_error:
+            raise pt.GhError(self.list_error)
+        return copy.deepcopy(self.comments)
 
     def viewer_login(self):
-        return "me"
+        import pushthrough as pt
+
+        if self.viewer_error:
+            raise pt.GhError("no login")
+        return self.viewer
 
     def repo_nwo(self):
         return "o/r"
