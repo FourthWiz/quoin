@@ -151,19 +151,104 @@ def test_first_install_adds_the_marketplace_and_installs(tmp_path, monkeypatch):
         f"plugin marketplace add {tmp_path / 'stage'} --scope user",
         "plugin marketplace update quoin",
         "plugin list --json",
-        "plugin install quoin@quoin --scope user",
+        "plugin install q@quoin --scope user",
     ]
 
 
 def test_reinstall_updates(tmp_path, monkeypatch):
-    log = _fake_claude(tmp_path, monkeypatch, listed=[{"id": "quoin@quoin", "scope": "user"}])
+    log = _fake_claude(tmp_path, monkeypatch, listed=[{"id": "q@quoin", "scope": "user"}])
     assert installer.install_plugin(tmp_path / "stage") == "update"
-    assert log.read_text().splitlines()[-1] == "plugin update quoin@quoin --scope user"
+    assert log.read_text().splitlines()[-1] == "plugin update q@quoin --scope user"
 
 
 def test_a_project_install_is_not_mistaken_for_a_user_install(tmp_path, monkeypatch):
-    _fake_claude(tmp_path, monkeypatch, listed=[{"id": "quoin@quoin", "scope": "project"}])
+    _fake_claude(tmp_path, monkeypatch, listed=[{"id": "q@quoin", "scope": "project"}])
     assert installer.install_plugin(tmp_path / "stage") == "install"
+
+
+def test_the_old_plugin_id_is_not_taken_for_the_current_one(tmp_path, monkeypatch):
+    _fake_claude(tmp_path, monkeypatch, listed=[{"id": "quoin@quoin", "scope": "user"}])
+    assert installer.install_plugin(tmp_path / "stage") == "install"
+
+
+def test_retiring_the_old_plugin_uninstalls_it_and_clears_enabled_plugins(tmp_path, monkeypatch):
+    log = _fake_claude(tmp_path, monkeypatch, listed=[
+        {"id": "quoin@quoin", "scope": "user"}, {"id": "q@quoin", "scope": "user"},
+    ])
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps(
+        {"enabledPlugins": {"quoin@quoin": True, "q@quoin": True, "other@m": False}, "model": "opus"}
+    ))
+    removed, problems = installer.retire_legacy_plugin(settings)
+    assert (removed, problems) == (["quoin@quoin"], [])
+    assert log.read_text().splitlines()[-1] == "plugin uninstall quoin@quoin --scope user"
+    data = json.loads(settings.read_text())
+    assert data == {"enabledPlugins": {"q@quoin": True, "other@m": False}, "model": "opus"}
+
+
+def test_retiring_is_a_no_op_without_the_old_plugin(tmp_path, monkeypatch):
+    log = _fake_claude(tmp_path, monkeypatch, listed=[{"id": "q@quoin", "scope": "user"}])
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"enabledPlugins": {"q@quoin": true}}')
+    before = settings.read_text()
+    assert installer.retire_legacy_plugin(settings) == ([], [])
+    assert "uninstall" not in log.read_text()
+    assert settings.read_text() == before
+    assert installer.retire_legacy_plugin(tmp_path / "missing.json") == ([], [])
+
+
+def test_a_failed_uninstall_of_the_old_plugin_names_the_manual_step(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    listed = json.dumps([{"id": "quoin@quoin", "scope": "user"}])
+    (bin_dir / "claude").write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        f"  'plugin list --json') echo '{listed}' ;;\n"
+        "  *) echo nope >&2; exit 1 ;;\n"
+        "esac\n"
+    )
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"enabledPlugins": {"quoin@quoin": true}}')
+    removed, problems = installer.retire_legacy_plugin(settings)
+    assert removed == []
+    assert len(problems) == 1 and "claude plugin uninstall quoin@quoin --scope user" in problems[0]
+    # Still installed, so its enabledPlugins key stays until the manual step.
+    assert json.loads(settings.read_text()) == {"enabledPlugins": {"quoin@quoin": True}}
+
+
+def test_an_old_plugin_at_another_scope_is_reported_not_removed(tmp_path, monkeypatch):
+    log = _fake_claude(tmp_path, monkeypatch, listed=[{"id": "quoin@quoin", "scope": "user"}])
+    removed, problems = installer.retire_legacy_plugin(tmp_path / "settings.json", scope="project")
+    assert removed == []
+    assert problems == [
+        "quoin@quoin is still installed at user scope; run 'claude plugin uninstall quoin@quoin --scope user'"
+    ]
+    assert "uninstall" not in log.read_text()
+
+
+def test_doctor_warns_while_the_old_plugin_is_installed(tmp_path, monkeypatch, capsys):
+    import pathlib as _pathlib
+
+    from quoin import cli
+
+    monkeypatch.setattr(_pathlib.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    monkeypatch.setenv(installer.STAGE_DIR_ENV, str(tmp_path / "stage"))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/true" if name == "claude" else None)
+    monkeypatch.setattr(installer, "plugin_entries", lambda cwd=None: [
+        {"id": "q@quoin", "scope": "user", "enabled": True, "version": "1"},
+        {"id": "quoin@quoin", "scope": "user", "enabled": True, "version": "0"},
+    ])
+    try:
+        cli.main(["doctor"])
+    except SystemExit:
+        pass
+    out = capsys.readouterr().out
+    assert "✓ plugin q@quoin 1 (enabled)" in out
+    assert "earlier id quoin@quoin is still installed at user scope" in out
 
 
 def test_a_failing_cli_call_is_reported(tmp_path, monkeypatch):

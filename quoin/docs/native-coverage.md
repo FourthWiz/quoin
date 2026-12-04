@@ -12,7 +12,7 @@ removal of that part.
 
 | Component | What it made up for | Native in Claude Code | Quoin now | Last checked |
 | --- | --- | --- | --- | --- |
-| Staged route across repositories (`/quoin:run` r2, `parallel_stages.py`, one branch name everywhere) | No coordination across repositories | None: worktrees, review and memory are per repository | Kept as the core; stage list from `impact.py --plan` | 2026-11-21 |
+| Staged route across repositories (`/q:run` r2, `parallel_stages.py`, one branch name everywhere) | No coordination across repositories | None: worktrees, review and memory are per repository | Kept as the core; stage list from `impact.py --plan` | 2026-11-21 |
 | Interface graph, `/discover`, discovery map, dirty and staleness markers | No project-level map | None across repositories; language-server plugins cover symbols inside one | Kept; map schema 2 with `interfaces`, generated `dependencies-map.md` and path-scoped rules | 2026-11-21 |
 | Cross-repository review (`review-cross`) | Per-repository review misses consumers | `/code-review` reviews one repository's diff | Kept; runs once after a staged change | 2026-11-21 |
 | Linked PRs (`/pr` across repositories, `link_prs.py`) | Per-repository PR flow | None for linked PRs | Kept | 2026-11-21 |

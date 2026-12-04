@@ -555,12 +555,12 @@ def _plugin_arm_repo(tmp_path):
     root = tmp_path / "plugin_arm"
     (root / "src" / "quoin").mkdir(parents=True)
     (root / "src" / "quoin" / "installer.py").write_text(
-        'PLUGIN_NAME = "quoin"\nMARKETPLACE_NAME = "quoin"\nPLUGIN_ID = "quoin@quoin"\n'
+        'PLUGIN_NAME = "q"\nMARKETPLACE_NAME = "quoin"\nPLUGIN_ID = "q@quoin"\n'
         'PLUGIN_PATHS = (".claude-plugin", "adapters/claude/skills", "hooks")\n'
     )
     src = root / "quoin"
     (src / ".claude-plugin").mkdir(parents=True)
-    (src / ".claude-plugin" / "plugin.json").write_text('{"name": "quoin", "version": "1.0.0"}')
+    (src / ".claude-plugin" / "plugin.json").write_text('{"name": "q", "version": "1.0.0"}')
     for name in ("run", "review", "run_hard"):
         (src / "adapters" / "claude" / "skills" / name).mkdir(parents=True)
         (src / "adapters" / "claude" / "skills" / name / "SKILL.md").write_text(name)
@@ -582,6 +582,6 @@ def test_a_plugin_arm_runs_through_the_plugin_run_skill(world):
     quoin = [s for s in starts if _arm_of(s) == "quoin-claude"]
     plain = [s for s in starts if _arm_of(s) == "simple-claude"]
     assert len(quoin) == len(plain) == len(w["tasks"])
-    assert all(s["argv"][-1].startswith("/quoin:run --autonomous ") for s in quoin)
-    assert all("/quoin:run" not in s["argv"][-1] for s in plain)
+    assert all(s["argv"][-1].startswith("/q:run --autonomous ") for s in quoin)
+    assert all("/q:run" not in s["argv"][-1] for s in plain)
     _no_leftovers(w)
