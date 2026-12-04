@@ -157,3 +157,70 @@ def test_rendered_loop_prompt_names_the_real_tick_file(tmp_path):
     assert tick_paths[0].resolve() == TICK_MD.resolve()
     helper = [Path(p) for p in paths if p.endswith("pushthrough.py")][0]
     assert helper.is_file()
+
+
+def test_start_resolves_named_people_to_slack_ids_and_never_notifies_nobody(regions):
+    step4 = regions["Start"].split("\n4. ")[1].split("\n5. ")[0]
+    assert "user lookup" in step4 and "slack_id" in step4 and "channel id" in step4
+    assert "ask again" in step4 and "display-only" in step4 and "GitHub channel" in step4
+
+
+def test_stale_restart_confirms_before_scheduling_or_running(regions):
+    stale = [l for l in regions["Start"].splitlines() if l.lstrip().startswith("- `stale`")][0]
+    restart = stale[stale.index("Restart"):stale.index("Start over")]
+    assert "H status --state P" in restart and "AskUserQuestion" in restart
+    assert restart.index("AskUserQuestion") < restart.index("H loop-prompt") < restart.index("step 8")
+    assert "stop --state P --reason stopped_by_user" in restart and "no pass runs" in restart
+
+
+def test_scheduler_absence_is_refused_before_the_confirmation(regions):
+    start = regions["Start"]
+    step2 = start.split("\n2. ")[1].split("\n3. ")[0]
+    assert "no `CronCreate` schema" in step2 and "nothing is written" in step2
+
+
+def test_temp_files_are_deleted_on_every_exit(regions):
+    step4 = regions["Start"].split("\n4. ")[1].split("\n5. ")[0]
+    assert "every exit" in step4 and "Cancel" in step4
+
+
+def test_cron_delete_requires_a_matching_prompt(skill, tick):
+    for text in (skill, tick):
+        assert "quoin pushthrough tick" in text
+
+
+def _helper_commands(text):
+    """(subcommand, argv) for each `H ...` / `python3 HELPER ...` invocation in the prose."""
+    import re
+
+    found = []
+    for code in re.findall(r"`([^`]+)`", text):
+        m = re.match(r"(?:H|python3 HELPER|python3 \$\{CLAUDE_PLUGIN_ROOT\}/scripts/pushthrough\.py) (\S+)(.*)$", code)
+        if m and not m.group(1).startswith(("`", "...")):
+            found.append((m.group(1), m.group(2)))
+    return found
+
+
+def test_prose_helper_commands_parse_against_the_real_parser(skill, tick):
+    import re
+
+    values = {
+        "SID": "s1", "JOBS": "j1", "P": "/p/s.json", "STATE": "/p/s.json", "PR": "7", "URL": "https://github.com/o/r/pull/7",
+        "FILE": "/p/f.json", "ID": "U1", "W": "w", "T": "t", "N": "3", "TS": "1.2", "C": "slack", "K": "1",
+    }
+    parser = pt._build_parser()
+    seen = set()
+    for subcmd, rest in _helper_commands(skill) + _helper_commands(tick):
+        rest = re.sub(r"\([^)]*\)", "", rest)
+        rest = re.sub(r"\[([^\]]*)\]", lambda m: m.group(1), rest)
+        rest = rest.replace("...", "").replace("@FILE", "@/p/f.json")
+        words = []
+        for w in shlex.split(rest):
+            words.append(values.get(w, w))
+        if subcmd == "init" or subcmd == "find":
+            words = [w for w in words if w != "--replace"] + (["--replace"] if "--replace" in words else [])
+        argv = [subcmd] + words
+        args = parser.parse_args(argv)
+        assert args.cmd == subcmd
+        seen.add(subcmd)
+    assert {"find", "init", "restart", "set-job", "loop-prompt", "stop", "status", "record-nudge"} <= seen

@@ -430,6 +430,11 @@ def test_init_validates_slack_ids(proj):
     assert out["ok"] is False and out["refusal"] == "bad_option" and "Slack id" in out["message"]
 
 
+def test_init_refuses_slack_recipients_without_a_slack_id(proj):
+    out = do_init(proj, recipients=[{"display": "channel"}])
+    assert out["ok"] is False and out["refusal"] == "bad_option" and "Slack user id" in out["message"]
+
+
 @pytest.mark.parametrize(
     "ref",
     ["https://github.com/../r/pull/7", "o/../r#7", "./r#7", "o/r%2e#7", "o/r?x#7", "https://github.com/o/%2e%2e/pull/7"],

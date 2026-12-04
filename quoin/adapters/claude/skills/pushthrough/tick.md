@@ -15,15 +15,16 @@ One line: "branch updated to its base; waiting for checks".
   in `nudge.thread.channel_id` / `thread_ts` (a top-level message when `thread_ts`
   is null). On success run
   `python3 HELPER record-nudge --state STATE --result posted --ts TS`. On failure run
-  `python3 HELPER record-nudge --state STATE --result failed`. One line: reminder K
+  `python3 HELPER record-nudge --state STATE --result failed`. One line: reminder `nudge.k`
   posted, or failed.
-- `nudge.done` true (GitHub): one line "review re-requested (reminder K)". When
+- `nudge.done` true (GitHub): one line "review re-requested (reminder `nudge.k`)". When
   `marker_pending` is true add "marker comment will retry".
 
 ## stop
 
 If `job_id` is present, run `ToolSearch` with query `select:CronList,CronDelete`
-when those schemas are not loaded, then call `CronList`. If `job_id` is listed,
+when those schemas are not loaded, then call `CronList`. If `job_id` is listed
+and that job's prompt contains "quoin pushthrough tick" and `STATE`,
 call `CronDelete` with it; never delete an unlisted id. For `already_stopped` do
 that silently. Otherwise print `report` (or `detail` when the reason is
 `state_unreadable`).
