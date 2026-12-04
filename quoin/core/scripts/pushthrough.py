@@ -1815,7 +1815,7 @@ def loop_prompt(state_file):
 CLOUD_MODES = ("chain", "recurring", "off")
 DEFAULT_CLOUD_MODE = "chain"
 CLOUD_MODE_ENV = "QUOIN_PUSHTHROUGH_CLOUD"
-CLOUD_HELPER_MIN_VERSION = "0.109.0"
+CLOUD_HELPER_MIN_VERSION = "0.110.0"
 FIRE_MINUTE = 7
 WINDOW_PAD_MIN = 60
 _SCHEDULE_NAME_RE = re.compile(r"^quoin-pushthrough ([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+) (\d{8}T\d{6}Z)$")
