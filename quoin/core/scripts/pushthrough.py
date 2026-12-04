@@ -1386,7 +1386,7 @@ def _state_lock(state_file):
             try:
                 replaced = os.stat(lock_path).st_ino != os.fstat(handle.fileno()).st_ino
             except FileNotFoundError:
-                replaced = False
+                replaced = True
         except BaseException:
             handle.close()
             raise
@@ -1612,6 +1612,9 @@ def status(state_file, now, client, live=True, session=None, live_jobs=None):
         "pr": state["pr"],
         "mode": state["mode"],
         "channel": state["channel"],
+        "recipients": state.get("recipients", []),
+        "slack_thread": state.get("slack_thread"),
+        "self": state.get("self", {}),
         "loop_status": _loop_status(state, session, live_jobs, now),
         "stopped": state.get("stopped"),
         "last_pass_at": state.get("last_pass_at"),

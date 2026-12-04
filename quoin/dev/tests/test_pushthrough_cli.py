@@ -3,6 +3,7 @@
 import copy
 import datetime as dt
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -338,6 +339,37 @@ def test_status_reports_every_field_without_writing(tmp_path):
         assert key in out
     assert out["nudge_count"] == 2 and out["cap"] == 8 and out["next_action"]["action"] == "nudge"
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+def test_status_carries_recipients_thread_and_self(tmp_path):
+    path = make(tmp_path)
+    state = load(path)
+    out = pt.status(path, NOW, fk.FakeClient(), live=False)
+    assert out["recipients"] == state["recipients"] and out["recipients"]
+    assert out["slack_thread"] == state.get("slack_thread") and out["self"] == state.get("self", {})
+
+
+def test_lock_waiter_retries_when_the_lock_file_was_unlinked(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    path = make(tmp_path)
+    lock_path = str(path) + ".lock"
+    holder = open(lock_path, "a")
+    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+    entered = []
+
+    def waiter():
+        with pt._state_lock(path):
+            entered.append(Path(lock_path).exists())
+
+    import threading
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    thread.join(0.3)
+    assert thread.is_alive()
+    os.unlink(lock_path)
+    holder.close()
+    thread.join(5)
+    assert not thread.is_alive() and entered == [True]
 
 
 def test_status_notes_a_github_failure_and_unknown_checks(tmp_path):

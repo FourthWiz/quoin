@@ -165,12 +165,21 @@ def test_start_resolves_named_people_to_slack_ids_and_never_notifies_nobody(regi
     assert "ask again" in step4 and "display-only" in step4 and "GitHub channel" in step4
 
 
-def test_stale_restart_confirms_before_scheduling_or_running(regions):
+def test_stale_restart_confirms_before_restarting_scheduling_or_running(regions):
     stale = [l for l in regions["Start"].splitlines() if l.lstrip().startswith("- `stale`")][0]
     restart = stale[stale.index("Restart"):stale.index("Start over")]
     assert "H status --state P" in restart and "AskUserQuestion" in restart
-    assert restart.index("AskUserQuestion") < restart.index("H loop-prompt") < restart.index("step 8")
-    assert "stop --state P --reason stopped_by_user" in restart and "no pass runs" in restart
+    assert restart.index("H status --state P") < restart.index("AskUserQuestion") < restart.index("H restart") < restart.index("H loop-prompt") < restart.index("step 8")
+    assert "H stop" not in restart and "untouched" in restart and "no pass runs" in restart
+
+
+def test_stale_restart_confirmation_fields_come_from_the_status_payload(regions, tmp_path):
+    stale = [l for l in regions["Start"].splitlines() if l.lstrip().startswith("- `stale`")][0]
+    restart = stale[stale.index("Restart"):stale.index("Start over")]
+    path = fk.write_state(tmp_path / "s.json")
+    payload = pt.status(path, fk.NOW, fk.FakeClient(), live=False)
+    for key in ("pr", "channel", "slack_thread", "recipients", "self", "window", "cap", "lifetime_end", "nudge_count"):
+        assert "`%s`" % key in restart and key in payload, key
 
 
 def test_scheduler_absence_is_refused_before_the_confirmation(regions):
