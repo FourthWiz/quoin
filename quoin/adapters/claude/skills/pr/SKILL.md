@@ -81,50 +81,60 @@ before 4a:
   ends check 4 (4b); other 3 warn+continue; missing script/criteria →
   note+continue.
 
-**Check 5 — uncommitted changes check** — `git status --porcelain`
-non-empty → STOP: "There are uncommitted changes. Please commit or stash
-them before running /pr."
+This skill runs as a fork and cannot ask the user anything: never call
+AskUserQuestion. Checks 5, 5b and Step 2 are decided by
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/pr_preflight.py` (one JSON object
+per call); follow its output, do not redo its work by hand.
 
-**Check 6 — push state check** —
-`git ls-remote --exit-code origin "$(git branch --show-current)" 2>/dev/null`
-- Exit 0: `already_pushed=true`. Exit 2: `already_pushed=false`.
+**Check 5 — uncommitted changes check** — `pr_preflight.py status`. Only
+tracked changes block (`git status --porcelain --untracked-files=no`):
+exit 1 → STOP: "There are uncommitted changes. Please commit or stash
+them before running /pr." Its `untracked` list never blocks (/pr never
+stages untracked files); name those files in the final report as a note.
 
-### Step 2: Version bump (conditional)
+**Check 5b — base freshness** — `pr_preflight.py freshen --base <base_name>`.
+It fetches the base and, when the branch is behind, rebases onto it,
+resolving a version-line conflict (base side) and a conflict in
+`CHANGELOG.md`'s `## [Unreleased]` section (both sides kept) itself.
+- `up_to_date` or `rebased`: continue; `rebased=true` when rebased, and
+  keep its `lease`.
+- `conflict` (exit 3): the rebase was aborted, nothing changed. STOP and
+  list `files`: "The branch conflicts with <base_name> in: <files>. Rebase
+  onto origin/<base_name>, resolve, and run /pr again." Push nothing.
+- `error`: report it and STOP.
 
-1. Scan repo root + immediate subdirs for version files:
-   - `pyproject.toml`: `version = "X.Y.Z"` under `[project]` or `[tool.poetry]`
-   - `package.json`: `"version": "X.Y.Z"`
-   - `setup.cfg`: `version = X.Y.Z`
-   - `Cargo.toml`: `version = "X.Y.Z"` under `[package]`
-   - `__about__.py`/`_version.py`: `__version__ = "X.Y.Z"`
+**Check 6 — push state check** — `already_pushed` from check 5b's output
+(`git ls-remote` on the current branch).
 
-2. If no version file is found, skip to Step 3.
+### Step 2: Version bump (decided, never asked)
 
-3. If a version file is found, ask the user:
-   ```
-   Version file detected: <file> (current version: X.Y.Z)
-   Bump type?
-   - patch → X.Y.(Z+1)
-   - minor → X.(Y+1).0
-   - major → (X+1).0.0
-   - skip  → do not bump
-   ```
-   Use AskUserQuestion with these 4 options.
+Run `pr_preflight.py bump --base-ref <base_ref> --apply`, adding
+`--bump minor|major` when the user passed one (`QUOIN_PR_DEFAULT_BUMP` sets
+the default, else patch). Per version file (`pyproject.toml`,
+`package.json`, `setup.cfg`, `Cargo.toml`, `__about__.py`, `_version.py`,
+`.claude-plugin/plugin.json`, at most two directories deep) it compares the
+branch's version with the base's:
 
-4. If the user chooses patch/minor/major:
-   - Edit the version string in the file using the correct regex for that file type.
-   - Commit: `git commit -m "chore: bump version to X.Y.Z"`
-   - Set `version_bump_committed=true`.
+| Branch vs base | Result |
+|---|---|
+| greater | skip: already bumped |
+| equal, or lower after the rebase | bump above the base (patch unless overridden) |
+| file new on the branch | skip |
 
-5. If the user chooses skip: set `version_bump_committed=false`.
+On a bump it also relabels the branch's own `(vX.Y.Z)` changelog entries
+and commits `chore: bump version to X.Y.Z`. Set
+`version_bump_committed` to its `committed`.
 
 ### Step 3: Push to remote (conditional)
 
-1. If `already_pushed=true` AND `version_bump_committed=false` AND
-   `cleanup_committed=false`: **skip** this step. (A cleanup commit also
-   forces the push, or it would land locally and never reach the remote the
-   PR is opened against.)
-2. Otherwise: run `git push -u origin "$(git branch --show-current)"`.
+1. If `already_pushed=true` AND `rebased=false` AND
+   `version_bump_committed=false` AND `cleanup_committed=false`: **skip**
+   this step. (A cleanup commit also forces the push, or it would land
+   locally and never reach the remote the PR is opened against.)
+2. If `rebased=true` AND `already_pushed=true`: run
+   `git push --force-with-lease=<lease> -u origin "$(git branch --show-current)"`
+   — never a plain `--force`, never force-push a branch that was not pushed.
+3. Otherwise: run `git push -u origin "$(git branch --show-current)"`.
    - If push fails, report the error and STOP.
 
 ### Step 4: Create PR

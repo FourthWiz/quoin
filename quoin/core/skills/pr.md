@@ -26,11 +26,13 @@ to the merge target branch and pull latest.
 - The target base branch (default: main).
 - Optional: a user-specified PR title override.
 - Optional: a user-specified base branch override (for stacked PRs).
+- Optional: a bump kind (`--bump minor|major`; default patch, or
+  `QUOIN_PR_DEFAULT_BUMP`).
 
 ## Outputs
 
-- A version bump commit (if a versioned package is detected and the user
-  chooses to bump).
+- A version bump commit (if a versioned package is detected and the branch
+  is not already above the base version).
 - A pushed branch on the remote.
 - A PR created on the hosting platform with a structured message (summary,
   changes, tests, related links).
@@ -58,14 +60,27 @@ to the merge target branch and pull latest.
    the two are not interchangeable. Refuse on main/master. Verify CLI
    present and authenticated. Run the pre-PR comment cleanup (non-blocking —
    a cleanup failure or nothing-to-clean never stops the PR). Check for
-   uncommitted changes. Determine if branch is already pushed.
-2. **Version bump (conditional):** Scan for version files (pyproject.toml,
-   package.json, Cargo.toml, setup.cfg, __about__.py, _version.py). If found,
-   offer patch/minor/major/skip bump options. Commit and push the bump if chosen.
+   uncommitted changes: only tracked changes block; untracked files are
+   listed in the report as a note, since the skill never stages them. Bring
+   the branch up to date with the base: fetch it and, when behind, rebase,
+   resolving a version-line conflict (base side) and a conflict in the
+   changelog's Unreleased section (both sides kept) mechanically; any other
+   conflict aborts the rebase and stops before anything is pushed. Determine
+   if branch is already pushed.
+2. **Version bump (decided, not asked):** For each version file
+   (pyproject.toml, package.json, Cargo.toml, setup.cfg, __about__.py,
+   _version.py, .claude-plugin/plugin.json), compare the branch's version
+   with the base's: greater means already bumped; equal or lower means bump
+   above the base, by patch unless a `--bump minor|major` argument or
+   `QUOIN_PR_DEFAULT_BUMP` says otherwise. Relabel the branch's own
+   changelog entries to the new version and commit the bump. The skill runs
+   in a background fork, so this never waits on a question.
 3. **Push (conditional):** Push branch if not already pushed, if a version
    bump added a new commit, or if the comment cleanup added its own commit —
    a cleanup commit also forces the push, since otherwise it would land
-   locally and never reach the remote the PR is opened against.
+   locally and never reach the remote the PR is opened against. After a
+   rebase of an already-pushed branch, push with `--force-with-lease`
+   against the remote head recorded before the rebase, never a plain force.
 4. **PR creation:** Derive title from branch name (kebab → title case, preserve
    ticket prefix). Build structured body: summary, changes (from git log),
    tests summary. Create PR targeting the base branch resolved at pre-flight
