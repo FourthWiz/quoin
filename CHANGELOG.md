@@ -10,6 +10,10 @@ All notable changes to Quoin are documented here. Format follows [Keep a Changel
 
 ### Changed
 
+- **The staged `/q:run` no longer recommends unattended runs** (v0.109.1). When you confirm a stage plan, proceeding here is the recommended option for any number of stages. The unattended option now says what it gives up: it runs in the background only, with no live view and no pause between stages, and r1 stages get no review (they are named when the plan has any).
+
+### Changed
+
 - **The plugin is now named `q`** (v0.109.0). Skills are typed `/q:run`, `/q:pr`, `/q:review-cross` and so on instead of `/quoin:<skill>`, and the capture mod's commands are `/q-task`, `/q-skip`, `/q-done` and `/q-inbox`. Only the plugin's name changed: the project, the `quoin` CLI, the Python package and the `quoin` marketplace keep theirs, so the install id is `q@quoin`. `quoin install` installs `q@quoin`, then uninstalls `quoin@quoin` at the same scope and drops it from `enabledPlugins`, with no manual step; `quoin doctor` checks `q@quoin` and warns while `quoin@quoin` is still installed. Task records, the inbox and the rest of the state under `.workflow_artifacts/` are keyed by project, not by plugin, so they are found as before. The benchmark harness reads each arm's plugin name from that arm's installer, so arms from before the rename still run as `/quoin:run`.
 
 ### Changed

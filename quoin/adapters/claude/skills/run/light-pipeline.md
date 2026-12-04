@@ -136,10 +136,11 @@ stage needs its own design work (a data migration strategy, a new public API
 with several consumers), stop and escalate instead (see Escalation).
 
 **Confirm.** Interactive: show the stage list and ask once (`AskUserQuestion`):
-proceed with these stages, run it as a single change instead (the plain
+proceed with these stages here (always the recommended option), run it as a single change instead (the plain
 route, as r1 when an r1 signal holds, else r0; set `## Scope` to match), or switch to
 `run_hard` (the switch procedure above, with no second question), or run the
-stages unattended (recommend it for three or more stages): add a
+stages unattended, never recommended; its text says: background only, no live
+view, no pause between stages, r1 stages unreviewed (name them). If chosen, add a
 `Branch: <task branch>` line under `## Overview`, then invoke the
 `run-unattended` skill with the task name and end the run there; each stage
 runs as its own `/goal` session. When
