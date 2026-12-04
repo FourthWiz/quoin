@@ -4,6 +4,10 @@ All notable changes to Quoin are documented here. Format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- **`/pushthrough` keeps a ready PR moving** (v0.110.0). A command you invoke yourself that nudges a ready PR toward approval. Each pass updates the branch through GitHub's update-branch call when it falls behind its base, waits for CI, and sends reviewer reminders inside your working hours as a Slack thread reply or a GitHub review re-request, up to a cap and for at most seven days; it then stops with a report. It runs in the cloud first, as a chain of one-off scheduled runs where each run books the next only while no stop condition has fired (a chain that ends without a stop note is reported on the next start or status), with `QUOIN_PUSHTHROUGH_CLOUD=recurring` for one recurring schedule instead and `off` to always run locally. When cloud is not possible it runs as a local `/loop` in the session and says why. A cloud stop leaves a note on the PR and sends you a Slack message. Some platform behaviour is still unverified; `quoin/docs/pushthrough-cloud-verification.md` is the manual checklist.
+
 ### Fixed
 
 - **The benchmark judge no longer fails a fix because the agent wrote a hidden test file** (v0.109.1). When an agent's patch created a file that SWE-bench's hidden test patch also adds (a test fixture or a new test module), `git apply` rejected the whole test patch, the hidden tests never ran and the row was judged a fail whatever the fix. The Verified judge now drops, before evaluation, every part of the agent's patch that touches a file of the instance's test patch, read through the pinned swebench install, and records the dropped files in `judge.json`; edits to existing test files were already replaced by the evaluation, so only the colliding new files change a verdict. When the test patch cannot be read the patch is judged unchanged and the row says so. `run_benchmark.py --judge-only --rejudge-test-overlap` re-judges already-final rows whose patch created such a file. Two sphinx tasks of the cross-task memory suite failed this way on the quoin arm in every run, and one large tiered task on the plain arm.
