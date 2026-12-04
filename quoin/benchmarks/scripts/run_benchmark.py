@@ -685,6 +685,7 @@ def _prepare_repos_main(suite_path: Path, tasks: list) -> int:
 
 def _judge_only_main(
     suite_path: Path, tasks: list, run_dir: Path, run_id: str, *, emulate_x86: bool = False,
+    rejudge_test_overlap: bool = False,
 ) -> int:
     """Re-judge recorded Verified sessions whose verdict is not final; spawns no agent."""
     from quoin.benchmarks.harness import runner
@@ -707,6 +708,7 @@ def _judge_only_main(
         snapshot_revision=tiered.get("dataset_revision"),
         judge=runner.judge_task,
         emulate_x86=emulate_x86,
+        rejudge_test_overlap=rejudge_test_overlap,
     )
     for row in rows:
         print(f"{row['cell']} {row['task_id']} {row['verdict']} final={row['judge_final']}")
@@ -741,6 +743,8 @@ def _check_flag_conflicts(parser, args) -> None:
         for other, other_active in exclusive:
             if other != name and other_active:
                 parser.error(f"{name} cannot be combined with {other}")
+    if args.rejudge_test_overlap and not args.judge_only:
+        parser.error("--rejudge-test-overlap needs --judge-only")
 
 
 def _is_paired(doc: dict) -> bool:
@@ -1561,6 +1565,12 @@ def build_parser() -> argparse.ArgumentParser:
              " final. Spawns no agent.",
     )
     parser.add_argument(
+        "--rejudge-test-overlap",
+        action="store_true",
+        help="With --judge-only, also re-judge final Verified rows whose patch creates"
+             " a file of the hidden test patch.",
+    )
+    parser.add_argument(
         "--retries",
         type=int,
         default=0,
@@ -1652,6 +1662,7 @@ def main() -> None:
         sys.exit(_judge_only_main(
             suite_path, suite, args.run_dir, args.run_id,
             emulate_x86=emulation_active(args.judge_emulation),
+            rejudge_test_overlap=args.rejudge_test_overlap,
         ))
 
     if paired:

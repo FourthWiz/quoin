@@ -451,6 +451,72 @@ def emulation_active(flag: bool, machine: Optional[str] = None) -> bool:
     return bool(flag) and (machine or platform.machine()).lower() in ARM_MACHINES
 
 
+_HIDDEN_TEST_PATHS_SNIPPET = (
+    "import json, sys\n"
+    "from swebench.harness.utils import load_swebench_dataset\n"
+    "rows = load_swebench_dataset(sys.argv[1], 'test', [sys.argv[2]])\n"
+    "print(json.dumps(rows[0]['test_patch'] if rows else None))\n"
+)
+_DIFF_HEADER_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+_hidden_test_paths_cache: dict = {}
+
+
+def patch_file_sections(patch: str) -> list:
+    """Split a git patch into (paths, text) sections, one per `diff --git` header.
+
+    Text before the first header is kept as a section with no paths.
+    """
+    sections, paths, buf = [], frozenset(), []
+    for line in patch.splitlines(keepends=True):
+        m = _DIFF_HEADER_RE.match(line.rstrip("\r\n"))
+        if m:
+            if buf:
+                sections.append((paths, "".join(buf)))
+            paths, buf = frozenset(m.groups()), []
+        buf.append(line)
+    if buf:
+        sections.append((paths, "".join(buf)))
+    return sections
+
+
+def hidden_test_paths(source_id: str, python: Optional[str] = None, run=subprocess.run) -> Optional[frozenset]:
+    """Files the instance's hidden test patch touches; None when it cannot be read.
+
+    The test patch is read through the pinned swebench install, so it never
+    lands in this repository or in an agent checkout.
+    """
+    if source_id in _hidden_test_paths_cache:
+        return _hidden_test_paths_cache[source_id]
+    python = python or os.environ.get(SWEBENCH_PYTHON_ENV) or sys.executable
+    try:
+        proc = run([python, "-c", _HIDDEN_TEST_PATHS_SNIPPET, VERIFIED_DATASET, source_id],
+                   capture_output=True, text=True, timeout=600)
+        test_patch = json.loads((proc.stdout or "").strip().splitlines()[-1]) if proc.returncode == 0 else None
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        test_patch = None
+    if not isinstance(test_patch, str):
+        return None
+    paths = frozenset(p for sec_paths, _ in patch_file_sections(test_patch) for p in sec_paths)
+    _hidden_test_paths_cache[source_id] = paths
+    return paths
+
+
+def strip_hidden_test_files(patch: str, test_paths) -> tuple:
+    """(patch without the sections that touch hidden test files, sorted dropped paths).
+
+    The hidden test patch is applied after the agent's patch; an agent edit to
+    one of its files makes `git apply` reject the whole test patch, so the
+    tests never run. The evaluation replaces those files anyway.
+    """
+    kept, dropped = [], set()
+    for paths, text in patch_file_sections(patch):
+        if paths & test_paths:
+            dropped |= paths
+        else:
+            kept.append(text)
+    return "".join(kept), sorted(dropped)
+
+
 def build_verified_command(
     python: str,
     source_id: str,
@@ -612,6 +678,15 @@ def judge_swebench_verified(
         extra["swebench_version"] = version
         if version != SWEBENCH_PINNED_VERSION:
             return done("error", "swebench-version-mismatch", False)
+
+        test_paths = hidden_test_paths(source_id, python, run)
+        if test_paths is None:
+            extra["hidden_test_overlap"] = "unchecked"
+        else:
+            patch, dropped = strip_hidden_test_files(patch, test_paths)
+            extra["dropped_hidden_test_files"] = dropped
+            if not patch.strip():
+                return done("fail", "empty-patch", True)
 
         eval_dir = Path(evidence_dir) / "swebench_eval"
         try:

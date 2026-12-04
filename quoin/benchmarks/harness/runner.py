@@ -34,7 +34,7 @@ from typing import Optional
 from . import arm_identity as _arm_identity
 from .config import BudgetSpec, HarnessConfig, quoin_route_or_default
 from .isolation import create_task_worktree, cleanup_task_worktree
-from .judge import judge_task, remove_pro_image
+from .judge import hidden_test_paths, judge_task, patch_file_sections, remove_pro_image
 from .repo_prep import RepoPrepError, capture_patch, cleanup_task_repo, prepare_task_repo
 from . import sequence_memory
 from .sources import PRO_SOURCE, VERIFIED_SOURCE, is_repo_task
@@ -748,6 +748,30 @@ def _run_one_verified_body(cell, task_spec, run_id, config, adapter, t_dir, stac
     return result
 
 
+def _touches_hidden_tests(t_dir: Path, spec: dict) -> bool:
+    """A judged Verified row whose recorded patch creates a file the hidden test patch touches.
+
+    Edits to existing test files are harmless (the evaluation checks those
+    files out again before applying its test patch); a file the agent created
+    is not reset and makes the test patch fail to apply.
+    """
+    if spec.get("source") != VERIFIED_SOURCE or not (t_dir / "judge.json").is_file():
+        return False
+    try:
+        patch = (t_dir / "diff.patch").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    touched = {
+        p for paths, text in patch_file_sections(patch)
+        if "\nnew file mode " in text or "\n--- /dev/null" in text
+        for p in paths
+    }
+    if not touched:
+        return False
+    test_paths = hidden_test_paths(spec.get("source_id", ""))
+    return bool(test_paths and touched & test_paths)
+
+
 def judge_pending_rows(
     run_dir,
     run_id: str,
@@ -756,9 +780,12 @@ def judge_pending_rows(
     snapshot_revision: Optional[str] = None,
     judge=None,
     emulate_x86: bool = False,
+    rejudge_test_overlap: bool = False,
 ) -> list:
     """Re-judge Verified and Pro rows whose session was recorded but whose verdict is not final.
 
+    With `rejudge_test_overlap`, a final Verified row is judged again when its
+    patch creates a file of the hidden test patch, which the judge now drops.
     Rows are judged task by task, every cell of a task back to back, so a Pro
     task's image is pulled once and can be removed before the next task's.
     """
@@ -774,7 +801,11 @@ def judge_pending_rows(
         judged_here = False
         for cell_dir in cell_dirs:
             t_dir = cell_dir / spec["id"]
-            if not t_dir.is_dir() or not is_judge_pending(t_dir):
+            if not t_dir.is_dir():
+                continue
+            if not is_judge_pending(t_dir) and not (
+                rejudge_test_overlap and _touches_hidden_tests(t_dir, spec)
+            ):
                 continue
             judged_here = True
             try:
