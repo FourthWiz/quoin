@@ -53,6 +53,10 @@ In as few Bash calls as possible:
    on main/master: from an up-to-date default branch if a remote exists, else HEAD.
 4. Unless `LEAN`, read `.workflow_artifacts/memory/lessons-learned.md` if
    present; keep only relevant entries.
+5. Unless `LEAN`/`MEMORY`, chain onto a setup call
+   `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/harvest.py" inbox --cwd "$(pwd)"`
+   (add `--autonomous` under `AUTONOMOUS`): a non-null `remind` goes into your
+   report once; `"auto": true` → follow `inbox.md` (this folder) first.
 
 ## Step 1b — Scope triage (inline)
 

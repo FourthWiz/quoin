@@ -449,3 +449,28 @@ def test_next_day_start_promotes_yesterdays_lesson(repo, monkeypatch):
         "**Applies to:** /implement\n**Promote?:** yes\n", encoding="utf-8")
     _hook("session-start", {**base, "source": "startup"})
     assert lessons.read_text(encoding="utf-8") == text
+
+
+def test_session_start_reminds_of_the_inbox_once_a_day(repo):
+    memory = _art(repo) / "memory"
+    memory.mkdir()
+    (memory / "inbox.md").write_text(
+        "# Inbox\n\n## 1 · pending · instruction\n\n- Task: none\n- Session: s0\n- Source: pr\n"
+        "- Target: CLAUDE.md\n\nRun database migrations through make migrate, never alembic directly.\n")
+    base = {"session_id": "s1", "cwd": str(repo), "source": "startup"}
+    out = json.loads(_hook("session-start", base))
+    reminder = "[quoin-S-6] 1 candidate(s) in the inbox, review with /q-inbox."
+    assert out["hookSpecificOutput"]["additionalContext"] == reminder
+    assert out["systemMessage"] == reminder
+    assert _hook("session-start", base) == ""
+
+
+def test_session_start_pointer_survives_a_failing_inbox(repo, monkeypatch):
+    _git(repo, "checkout", "-q", "-b", "feat/titled")
+    base = {"session_id": "s1", "cwd": str(repo)}
+    _hook("post-tool-use", {**base, "tool_name": "Edit", "tool_input": {"file_path": str(repo / "a")}})
+    import harvest
+    monkeypatch.setattr(harvest, "inbox_status", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
+    out = json.loads(_hook("session-start", {**base, "source": "resume"}))
+    assert "feat-titled/brief.md" in out["hookSpecificOutput"]["additionalContext"]
+    assert "systemMessage" not in out

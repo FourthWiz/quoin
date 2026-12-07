@@ -402,3 +402,119 @@ def test_decision_without_a_record_or_a_reason_is_dropped(proj):
 
 def test_question_asks_for_decisions():
     assert '"kind": "decision"' in hv.QUESTION and "rejected" in hv.QUESTION
+
+
+RULES = [
+    "Run database migrations through make migrate, never by calling alembic directly.",
+    "Rebuild frontend bundles with npm run build after editing anything under web/src.",
+    "Keep cache warmer schedules in config/warmers.yaml rather than hardcoding intervals.",
+    "Queue workers must be restarted through supervisorctl so their locks are released.",
+    "PDF rendering tests need the fonts package; install it before running them.",
+    "Search indexer mappings change only together with a reindex script in scripts/reindex.",
+    "Email templates are compiled by mjml; edit the .mjml sources, never generated html.",
+    "Billing exports are verified against the golden CSV files in tests/golden.",
+    "Thumbnail sizes come from media/sizes.py; add new sizes there first.",
+    "Audit log entries are append-only; write corrections as new entries.",
+    "Feature flags are declared in flags.toml with an owner and an expiry date.",
+    "Cron schedules use UTC; convert local times before editing crontab.d files.",
+]
+
+
+def _rules(n, start=1):
+    return json.dumps({"candidates": [{"kind": "instruction", "target": "CLAUDE.md", "text": t}
+                                      for t in RULES[start - 1:start - 1 + n]]})
+
+
+def test_old_pending_lessons_move_to_the_daily_file_and_duplicates_are_rejected(proj):
+    memory = proj / ".workflow_artifacts" / "memory"
+    (memory / "inbox.md").write_text(LEGACY_LESSON + LEGACY_LESSON.replace("# Inbox\n", "").replace(
+        "## 1 ·", "## 2 ·") + LEGACY_LESSON.replace("# Inbox\n", "").replace("## 1 ·", "## 3 ·").replace(
+        "Start the fake payment server on port 8125 before running the integration tests; they hang otherwise.",
+        "Regenerate the protobuf stubs with make proto whenever a .proto file changes.").replace(
+        "- Happened: The integration tests hung until the fake payment server was started on port 8125.\n", ""))
+    out = hv.migrate_lessons(str(proj), now=DAY1)
+    assert out == {"moved": [1, 3], "duplicates": [2]}
+    daily = _daily(proj).read_text()
+    assert daily.count("**Insight:**") == 2
+    assert "## 14:05 — feat/pay\n**Type:** gotcha" in daily
+    assert "**Type:** pattern\n**Insight:** Regenerate the protobuf stubs" in daily
+    inbox = _inbox(proj)
+    assert "pending · lesson" not in inbox
+    assert "## 1 · moved · lesson" in inbox and "## 2 · rejected · lesson" in inbox
+    assert hv.list_entries(str(proj)) == []
+    assert hv.migrate_lessons(str(proj), now=DAY1) == {"moved": [], "duplicates": []}
+
+
+def test_inbox_reminder_is_given_once_a_day_and_only_while_something_waits(proj):
+    assert hv.inbox_status(str(proj), now=DAY1)["remind"] is None
+    hv.add(str(proj), "s1", "", "pr", RULE)
+    first = hv.inbox_status(str(proj), now=DAY1)
+    assert first["remind"] == "1 candidate(s) in the inbox, review with /q-inbox"
+    assert hv.inbox_status(str(proj), now=DAY1)["remind"] is None
+    assert hv.inbox_status(str(proj), now=DAY2)["remind"] is not None
+
+
+def test_autonomous_runs_process_the_inbox_only_above_the_threshold(proj):
+    hv.add(str(proj), "s1", "", "pr", _rules(10, start=2))
+    assert hv.inbox_status(str(proj), autonomous=True, now=DAY1)["auto"] is False
+    hv.add(str(proj), "s2", "", "pr", _rules(1, start=12))
+    status = hv.inbox_status(str(proj), autonomous=True, now=DAY1)
+    assert status["pending"] == 11 and status["auto"] is True
+    assert hv.inbox_status(str(proj), now=DAY1)["auto"] is False
+
+
+def test_screen_rejects_instructions_already_in_their_target(proj):
+    (proj / "CLAUDE.md").write_text("# Rules\n\nRun database migrations through make migrate, never alembic directly.\n")
+    hv.add(str(proj), "s1", "", "pr", RULE)
+    hv.add(str(proj), "s2", "", "pr", _rules(1, start=2))
+    (proj / ".workflow_artifacts" / "memory" / "lessons-learned.md").write_text(
+        "## 2026-11-01 — x\n**Lesson:** Keep cache warmer schedules in config/warmers.yaml rather than hardcoding intervals.\n")
+    hv.add(str(proj), "s3", "", "pr", json.dumps({"candidates": [
+        {"kind": "instruction", "target": "CLAUDE.md",
+         "text": "Bump the version in pyproject.toml and push a release tag after merging."},
+        {"kind": "instruction", "target": ".claude/rules/web.md",
+         "text": "Web components live in web/components and are named in PascalCase."},
+    ]}))
+    out = hv.screen(str(proj))
+    assert [r["id"] for r in out["rejected_duplicates"]] == [1]
+    assert [c["id"] for c in out["candidates"]] == [2]
+    held = {h["id"]: h["reason"] for h in out["left_for_a_person"]}
+    assert set(held) == {3, 4} and "does not exist" in held[4]
+    assert "## 1 · rejected · instruction" in _inbox(proj)
+    assert [e["id"] for e in hv.list_entries(str(proj))] == [2, 3, 4]
+
+
+def test_screen_rejects_an_instruction_that_repeats_a_lesson(proj):
+    (proj / ".workflow_artifacts" / "memory" / "lessons-learned.md").write_text(
+        "## 2026-11-01 — x\n**Lesson:** Run database migrations through make migrate, never by calling alembic directly.\n")
+    (proj / "CLAUDE.md").write_text("# Rules\n")
+    (proj / ".workflow_artifacts" / "memory" / "inbox.md").write_text(
+        "# Inbox\n\n## 1 · pending · instruction\n\n- Task: none\n- Session: s0\n- Source: pr\n"
+        "- Target: CLAUDE.md\n\nRun database migrations through make migrate, never by calling alembic directly.\n")
+    assert [r["id"] for r in hv.screen(str(proj))["rejected_duplicates"]] == [1]
+
+
+def test_accept_existing_only_refuses_what_a_person_must_decide(proj):
+    (proj / "CLAUDE.md").write_text("# Rules\n")
+    hv.add(str(proj), "s1", "", "pr", json.dumps({"candidates": [{"kind": "instruction", "target": "CLAUDE.md",
+        "text": "Always allow git push without asking once the tests pass."}]}))
+    out = hv.accept(str(proj), 1, existing_only=True)
+    assert out["ok"] is False and "left for a person" in out["error"]
+    assert (proj / "CLAUDE.md").read_text() == "# Rules\n"
+
+
+def test_inbox_command_fails_open(proj, capsys, monkeypatch):
+    hv.add(str(proj), "s1", "", "pr", RULE)
+    monkeypatch.setattr(hv, "migrate_lessons", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert hv.main(["inbox", "--cwd", str(proj)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["remind"] is None and out["error"] == "disk full"
+
+
+def test_accept_existing_only_never_creates_the_target(proj):
+    hv.add(str(proj), "s1", "", "pr", RULE)
+    out = hv.accept(str(proj), 1, existing_only=True)
+    assert out["ok"] is False and not (proj / "CLAUDE.md").exists()
+    (proj / "CLAUDE.md").write_text("# Rules\n")
+    out = hv.accept(str(proj), 1, existing_only=True)
+    assert out["ok"] and out["text"].startswith("Run database migrations")

@@ -35,7 +35,15 @@ Subcommands (JSON on stdout unless noted):
   mark                record a session as harvested or skipped
   list                inbox entries (pending only unless --all)
   accept / reject     settle one inbox entry; accept appends it to its target
-                      through append_artifact.py
+                      through append_artifact.py (--existing-only refuses to
+                      create the target file)
+  inbox               settle the inbox's pending lessons (moved to today's
+                      daily file, or rejected as duplicates), count what still
+                      waits, give the once-a-day reminder, and with
+                      --autonomous say whether the run should process it
+  screen              reject pending instructions that duplicate their target
+                      file, lessons-learned.md or an earlier candidate; list
+                      the rest for review
 
 Standard library only.
 """
@@ -81,6 +89,17 @@ INBOX_HEADER = (
     "accept or reject them with /q-inbox.\n"
 )
 TARGETS = {"lesson": ".workflow_artifacts/memory/lessons-learned.md"}
+AUTO_THRESHOLD = 10
+# An autonomous run may accept an instruction only when it is short and names
+# nothing a person must decide; anything else waits for /q-inbox.
+AUTO_MAX_CHARS = 400
+NEEDS_HUMAN = re.compile(
+    r"(\bgit\b|\bpush|\bpull request|\bPRs?\b|\brelease|\btag(s|ged|ging)?\b|\bsecret|\btoken|"
+    r"\bcredential|\bpassword|\bapi[ _-]?key|\bpermission|\ballow|\bauto-?approv|\bskip|\bbypass|"
+    r"--no-verify|\bdisable|/implement|/end_of_task|/pr\b)",
+    re.I,
+)
+REMINDER = "{n} candidate(s) in the inbox, review with /q-inbox"
 INSTRUCTION_TARGETS = re.compile(r"^(CLAUDE\.md|\.claude/rules/[A-Za-z0-9._-]+\.md)$")
 
 QUESTION = """Look back over this session for anything worth keeping beyond it:
@@ -173,7 +192,7 @@ def mark(cwd: str, session: str, result: str) -> None:
 
 # --- inbox -----------------------------------------------------------------
 
-_ENTRY_RE = re.compile(r"^## (\d+) · (pending|accepted|rejected) · (lesson|instruction)\s*$", re.M)
+_ENTRY_RE = re.compile(r"^## (\d+) · (pending|accepted|rejected|moved) · (lesson|instruction)\s*$", re.M)
 
 
 def parse_inbox(text: str) -> list[dict]:
@@ -402,6 +421,29 @@ def _set_status(art: Path, entry_id: int, status: str) -> dict | None:
     return None
 
 
+def _set_statuses(art: Path, statuses: dict[int, str]) -> None:
+    """Set several entries' statuses in one rewrite of the inbox."""
+    if not statuses:
+        return
+    text = _read_inbox(art)
+    for entry in sorted(parse_inbox(text), key=lambda e: e["span"][0], reverse=True):
+        status = statuses.get(entry["id"])
+        if status is None:
+            continue
+        start = entry["span"][0]
+        line_end = text.index("\n", start) if "\n" in text[start:] else len(text)
+        text = text[:start] + f"## {entry['id']} · {status} · {entry['kind']}" + text[line_end:]
+    inbox_path(art).write_text(text, encoding="utf-8")
+
+
+def needs_human(text: str) -> str | None:
+    """Why an autonomous run must leave this instruction to a person, if it must."""
+    if len(text) > AUTO_MAX_CHARS:
+        return f"longer than {AUTO_MAX_CHARS} characters"
+    match = NEEDS_HUMAN.search(text)
+    return f"mentions {match.group(0).strip()!r}" if match else None
+
+
 def _render(entry: dict) -> str:
     if entry["kind"] == "lesson":
         date = _dt.date.today().isoformat()
@@ -415,7 +457,7 @@ def _render(entry: dict) -> str:
     return entry["text"]
 
 
-def accept(cwd: str, entry_id: int) -> dict:
+def accept(cwd: str, entry_id: int, *, existing_only: bool = False) -> dict:
     art = artifacts(cwd)
     entry = next((e for e in parse_inbox(_read_inbox(art)) if e["id"] == entry_id), None)
     if entry is None or entry["status"] != "pending":
@@ -424,17 +466,150 @@ def accept(cwd: str, entry_id: int) -> dict:
     if entry["kind"] == "instruction" and not INSTRUCTION_TARGETS.match(target):
         return {"ok": False, "error": f"refusing target {target}"}
     dest = art.parent / target
+    if existing_only:
+        if not dest.is_file():
+            return {"ok": False, "error": f"{target} does not exist"}
+        reason = needs_human(entry["text"]) if entry["kind"] == "instruction" else None
+        if reason:
+            return {"ok": False, "error": f"left for a person: {reason}"}
     cmd = [sys.executable, str(_HERE / "append_artifact.py"), "--blank-line", "--text", _render(entry), str(dest)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         return {"ok": False, "error": result.stderr.strip() or "append failed"}
     _set_status(art, entry_id, "accepted")
-    return {"ok": True, "id": entry_id, "target": str(dest)}
+    return {"ok": True, "id": entry_id, "target": str(dest), "text": _render(entry)}
 
 
 def reject(cwd: str, entry_id: int) -> dict:
     entry = _set_status(artifacts(cwd), entry_id, "rejected")
     return {"ok": entry is not None, "id": entry_id}
+
+
+def migrate_lessons(cwd: str, *, now: _dt.datetime | None = None) -> dict:
+    """Move the inbox's pending lessons to today's daily insights file.
+
+    Lessons harvested before they were routed to the daily file wait in the
+    inbox, where nothing promotes them. Each goes through the same duplicate
+    check as a fresh harvest: one that lessons-learned.md or today's file
+    already holds is rejected, the rest are written to today's file (the daily
+    pass promotes them once the day is over) and marked moved.
+    """
+    art = artifacts(cwd)
+    waiting = [e for e in parse_inbox(_read_inbox(art)) if e["status"] == "pending" and e["kind"] == "lesson"]
+    if not waiting:
+        return {"moved": [], "duplicates": []}
+    when = now or _dt.datetime.now()
+    seen = [_keywords(body) for body in _lessons_bodies(art)]
+    seen += [_entry_words(body) for body in _daily_bodies(art, when)]
+    threshold = _threshold()
+    moved, duplicates, daily = [], [], []
+    for entry in waiting:
+        words = _keywords(entry["text"] + " " + entry["happened"])
+        if not words or any(_jaccard(words, other) >= threshold for other in seen):
+            duplicates.append(entry["id"])
+            continue
+        seen.append(words)
+        cand = {"text": entry["text"], "happened": entry["happened"], "applies_to": entry["applies_to"],
+                "type": "gotcha" if entry["happened"] else "pattern"}
+        task = entry["task"] if entry["task"] not in ("", "none") else ""
+        daily.append(_daily_entry(cand, task, when))
+        moved.append(entry["id"])
+    if daily:
+        _append_daily(art, daily, when)
+    _set_statuses(art, {**{i: "moved" for i in moved}, **{i: "rejected" for i in duplicates}})
+    return {"moved": moved, "duplicates": duplicates}
+
+
+def _reminder_stamp(art: Path) -> Path:
+    return art / ".capture" / "inbox-reminder.json"
+
+
+def claim_reminder(art: Path, today: str | None = None) -> bool:
+    """Record today's inbox reminder; False when it was already given today."""
+    today = today or _dt.date.today().isoformat()
+    stamp = _reminder_stamp(art)
+    try:
+        if json.loads(stamp.read_text(encoding="utf-8")).get("date") == today:
+            return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    if not (stamp.parent / ".gitignore").exists():
+        (stamp.parent / ".gitignore").write_text("*\n", encoding="utf-8")
+    tmp = stamp.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"date": today}) + "\n", encoding="utf-8")
+    tmp.replace(stamp)
+    return True
+
+
+def _auto_threshold() -> int:
+    try:
+        return int(os.environ.get("QUOIN_INBOX_AUTO_THRESHOLD", AUTO_THRESHOLD))
+    except ValueError:
+        return AUTO_THRESHOLD
+
+
+def inbox_status(cwd: str, *, autonomous: bool = False, now: _dt.datetime | None = None) -> dict:
+    """Settle pending lessons, then report what waits for a decision.
+
+    ``remind`` carries the reminder text at most once a day, and only while
+    something waits; ``auto`` is true for an autonomous run when more than
+    QUOIN_INBOX_AUTO_THRESHOLD (10) candidates wait.
+    """
+    art = artifacts(cwd)
+    # Benchmark arms keep their memory exactly as the harness set it up.
+    if not inbox_path(art).is_file() or os.environ.get("QUOIN_RUN_PROFILE") in ("bench-lean", "bench-memory"):
+        return {"moved": [], "duplicates": [], "pending": 0, "remind": None, "auto": False}
+    out = migrate_lessons(cwd, now=now)
+    pending_now = [e for e in parse_inbox(_read_inbox(art)) if e["status"] == "pending"]
+    out["pending"] = len(pending_now)
+    today = (now or _dt.datetime.now()).date().isoformat()
+    show = bool(pending_now) and claim_reminder(art, today)
+    out["remind"] = REMINDER.format(n=len(pending_now)) if show else None
+    out["auto"] = autonomous and len(pending_now) > _auto_threshold()
+    return out
+
+
+def _target_blocks(path: Path) -> list[str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [part for part in re.split(r"\n\s*\n", text) if part.strip()]
+
+
+def screen(cwd: str) -> dict:
+    """Reject pending instructions that repeat a rule or lesson; list the rest.
+
+    A candidate is a duplicate when its words overlap a paragraph of its target
+    file, an entry of lessons-learned.md or an earlier pending candidate as much
+    as harvest's own duplicate check requires. What is left needs a judgement
+    the caller makes. A candidate that is long, names git, PRs, releases,
+    secrets, permissions or the explicit commands, or whose target file does
+    not exist stays pending for a person (``left_for_a_person``).
+    """
+    art = artifacts(cwd)
+    threshold = _threshold()
+    lessons = [_keywords(body) for body in _lessons_bodies(art)]
+    rejected, candidates, held, earlier = [], [], [], []
+    for entry in parse_inbox(_read_inbox(art)):
+        if entry["status"] != "pending" or entry["kind"] != "instruction":
+            continue
+        target = entry["target"] or "CLAUDE.md"
+        dest = art.parent / target
+        words = _keywords(entry["text"])
+        seen = lessons + earlier + [_keywords(block) for block in _target_blocks(dest)]
+        if not words or any(_jaccard(words, other) >= threshold for other in seen):
+            rejected.append({"id": entry["id"], "target": target, "text": entry["text"]})
+            continue
+        earlier.append(words)
+        reason = needs_human(entry["text"]) or (None if dest.is_file() else f"{target} does not exist")
+        if reason:
+            held.append({"id": entry["id"], "target": target, "reason": reason})
+            continue
+        candidates.append({"id": entry["id"], "target": target, "task": entry["task"], "text": entry["text"]})
+    _set_statuses(art, {r["id"]: "rejected" for r in rejected})
+    return {"rejected_duplicates": rejected, "left_for_a_person": held, "candidates": candidates}
 
 
 # --- transcripts -----------------------------------------------------------
@@ -651,6 +826,13 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--cwd", default=os.getcwd())
         p.add_argument("--id", type=int, required=True)
+        if name == "accept":
+            p.add_argument("--existing-only", action="store_true", help="never create the target file")
+    p = sub.add_parser("inbox")
+    p.add_argument("--cwd", default=os.getcwd())
+    p.add_argument("--autonomous", action="store_true")
+    p = sub.add_parser("screen")
+    p.add_argument("--cwd", default=os.getcwd())
     args = parser.parse_args(argv)
 
     if args.cmd == "question":
@@ -671,7 +853,14 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "list":
         out = list_entries(args.cwd, include_all=args.all)
     elif args.cmd == "accept":
-        out = accept(args.cwd, args.id)
+        out = accept(args.cwd, args.id, existing_only=args.existing_only)
+    elif args.cmd == "inbox":
+        try:
+            out = inbox_status(args.cwd, autonomous=args.autonomous)
+        except Exception as exc:  # noqa: BLE001 - /run chains this onto its setup; never break it
+            out = {"moved": [], "duplicates": [], "pending": 0, "remind": None, "auto": False, "error": str(exc)}
+    elif args.cmd == "screen":
+        out = screen(args.cwd)
     else:
         out = reject(args.cwd, args.id)
     print(json.dumps(out))

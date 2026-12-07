@@ -146,6 +146,17 @@ scores them. Instruction edits land in `.workflow_artifacts/memory/inbox.md`
 and take effect only when you accept them: `/q-inbox` opens a pane where
 `a` accepts (appending to the named instruction file) and `x` rejects.
 
+Lessons harvested into the inbox by older versions are moved to today's daily
+file at the next session start or `/q:run` (duplicates are rejected), so
+nothing but instruction edits waits there. While something waits, the session
+start or the first `/q:run` of the day says once how many candidates there
+are. An autonomous `/q:run` that finds more than 10
+(`QUOIN_INBOX_AUTO_THRESHOLD`) settles them itself: it rejects duplicates and
+stale candidates, accepts only short, purely additive edits to an existing
+file that weaken no rule and touch nothing about git, PRs, releases,
+credentials or the explicit-command rules, lists every accepted file and text
+in its report so it can be reverted, and leaves the rest for you.
+
 Once a day, at the first session start, the plugin deletes this project's
 transcripts (`~/.claude/projects/<project>/*.jsonl`) older than 30 days
 (`QUOIN_TRANSCRIPT_RETENTION_DAYS`; `0` turns it off), but only those already

@@ -1,7 +1,7 @@
 /** One inbox candidate as the inbox pane shows it. */
 export type InboxEntry = {
   id: number
-  status: 'pending' | 'accepted' | 'rejected'
+  status: 'pending' | 'accepted' | 'rejected' | 'moved'
   kind: 'lesson' | 'instruction'
   task: string
   session: string
