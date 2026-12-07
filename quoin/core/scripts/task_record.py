@@ -798,6 +798,10 @@ def hook(event: str, data: dict) -> str:
     cwd = data.get("cwd") or os.getcwd()
     if not session:
         return ""
+    # A background discovery refresh is not the person's work: it opens no
+    # task, journals nothing and starts no further background jobs.
+    if os.environ.get("QUOIN_DISCOVERY_REFRESH_CHILD") == "1":
+        return ""
     if event == "post-tool-use":
         if data.get("tool_name") not in EDIT_TOOLS or mod_active(session):
             return ""
@@ -848,6 +852,9 @@ def hook(event: str, data: dict) -> str:
         if (art / "memory" / "discovery-dirty").is_file():
             script = Path(__file__).resolve().parent / "gen_rules.py"
             _spawn([sys.executable, str(script), "--if-dirty", "--project-root", str(art.parent)])
+        if (art / "memory").is_dir():
+            refresh = Path(__file__).resolve().parent / "discovery_refresh.py"
+            _spawn([sys.executable, str(refresh), "--project-root", str(art.parent)])
         _start_daily_pass(art, cwd, session, data.get("transcript_path"))
         state = load_state(art, session)
         task = None

@@ -308,6 +308,31 @@ def test_commit_runs_the_discovery_check(repo, monkeypatch):
     assert argv[1].endswith("discovery_dirty.py") and argv[argv.index("--task") + 1] == "feat/commit"
 
 
+def test_session_start_starts_the_discovery_refresh(repo, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tr, "_spawn", calls.append)
+    base = {"session_id": "dr", "cwd": str(repo)}
+    _hook("session-start", {**base, "source": "startup"})
+    assert not any(argv[1].endswith("discovery_refresh.py") for argv in calls)  # no memory yet
+    (_art(repo) / "memory").mkdir()
+    _hook("session-start", {**base, "source": "startup"})
+    [argv] = [a for a in calls if a[1].endswith("discovery_refresh.py")]
+    assert argv[argv.index("--project-root") + 1] == str(repo)
+
+
+def test_refresh_session_leaves_no_record(repo, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tr, "_spawn", calls.append)
+    monkeypatch.setenv("QUOIN_DISCOVERY_REFRESH_CHILD", "1")
+    (_art(repo) / "memory").mkdir()
+    _git(repo, "checkout", "-q", "-b", "feat/user-task")
+    base = {"session_id": "rc", "cwd": str(repo)}
+    _hook("session-start", {**base, "source": "startup"})
+    _hook("post-tool-use", {**base, "tool_name": "Write", "tool_input": {"file_path": str(repo / "a")}})
+    _hook("stop", {**base, "last_assistant_message": "done"})
+    assert calls == [] and _files(repo) == []
+
+
 def test_decision_is_journaled_with_its_reason(repo):
     _git(repo, "checkout", "-q", "-b", "feat/pick")
     tr.open_record(str(repo), "d1", str(repo / "a.py"))

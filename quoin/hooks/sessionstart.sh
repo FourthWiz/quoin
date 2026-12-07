@@ -236,7 +236,18 @@ if [ "${_DISC_SKIP_S5:-0}" = "0" ]; then
     _disc_rc=0   # no python → no signal → no banner (fail-OPEN)
   fi
   case "$_disc_rc" in
-    10) _disc_banner="[quoin-S-5] Discovery memory may be stale — run /start_of_day or /discover to refresh. Set QUOIN_DISCOVERY_REFRESH_DISABLE=1 to silence." ;;
+    10)
+      # The capture session-start hook starts the background refresh unless a
+      # benchmark profile, the refresh's own session or a missing claude CLI
+      # rules it out; say so only when it will run.
+      case "${QUOIN_RUN_PROFILE:-}" in bench-lean|bench-memory) _disc_bg=0 ;; *) _disc_bg=1 ;; esac
+      [ "${QUOIN_DISCOVERY_REFRESH_CHILD:-}" = "1" ] && _disc_bg=0
+      command -v claude >/dev/null 2>&1 || _disc_bg=0
+      if [ "$_disc_bg" = "1" ]; then
+        _disc_banner="[quoin-S-5] Discovery memory is stale — it is being refreshed in the background; nothing to wait for. Set QUOIN_DISCOVERY_REFRESH_DISABLE=1 to turn this off."
+      else
+        _disc_banner="[quoin-S-5] Discovery memory may be stale — run /start_of_day or /discover to refresh. Set QUOIN_DISCOVERY_REFRESH_DISABLE=1 to silence."
+      fi ;;
     11) _disc_banner="[quoin-S-5] No discovery memory found — run /discover to index the project." ;;
     12) _disc_banner="[quoin-S-5] Serena project memory is stale — run /start_of_day and choose 'Set up / Refresh Serena memory'. Set QUOIN_DISCOVERY_REFRESH_DISABLE=1 to silence." ;;
     *)  _disc_banner="" ;;   # 0 fresh/disabled, 2 error → silent (fail-OPEN)
