@@ -308,6 +308,18 @@ def test_commit_runs_the_discovery_check(repo, monkeypatch):
     assert argv[1].endswith("discovery_dirty.py") and argv[argv.index("--task") + 1] == "feat/commit"
 
 
+def test_session_start_starts_the_discovery_refresh(repo, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tr, "_spawn", calls.append)
+    base = {"session_id": "dr", "cwd": str(repo)}
+    _hook("session-start", {**base, "source": "startup"})
+    assert not any(argv[1].endswith("discovery_refresh.py") for argv in calls)  # no memory yet
+    (_art(repo) / "memory").mkdir()
+    _hook("session-start", {**base, "source": "startup"})
+    [argv] = [a for a in calls if a[1].endswith("discovery_refresh.py")]
+    assert argv[argv.index("--project-root") + 1] == str(repo)
+
+
 def test_decision_is_journaled_with_its_reason(repo):
     _git(repo, "checkout", "-q", "-b", "feat/pick")
     tr.open_record(str(repo), "d1", str(repo / "a.py"))
