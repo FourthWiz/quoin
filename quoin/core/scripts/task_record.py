@@ -798,6 +798,10 @@ def hook(event: str, data: dict) -> str:
     cwd = data.get("cwd") or os.getcwd()
     if not session:
         return ""
+    # A background discovery refresh is not the person's work: it opens no
+    # task, journals nothing and starts no further background jobs.
+    if os.environ.get("QUOIN_DISCOVERY_REFRESH_CHILD") == "1":
+        return ""
     if event == "post-tool-use":
         if data.get("tool_name") not in EDIT_TOOLS or mod_active(session):
             return ""

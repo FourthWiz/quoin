@@ -4,10 +4,8 @@ time per project."""
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import stat
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -66,14 +64,13 @@ def test_switches_turn_it_off(tmp_path, env):
 
 def test_one_refresh_at_a_time(tmp_path):
     lock = tmp_path / "m" / dr.LOCK_NAME
-    assert dr.acquire_lock(lock) is True
-    assert dr.acquire_lock(lock) is False  # this live process holds it
-    dr.release_lock(lock)
-    assert not lock.exists()
-    lock.write_text(json.dumps({"pid": 2 ** 22 + 12345, "started": time.time()}))
-    assert dr.acquire_lock(lock) is True  # owner is gone: reclaimed
-    lock.write_text(json.dumps({"pid": os.getpid(), "started": time.time() - dr.SESSION_TIMEOUT_S - 1}))
-    assert dr.acquire_lock(lock) is True  # too old: reclaimed
+    first = dr.acquire_lock(lock)
+    assert first is not None
+    assert dr.acquire_lock(lock) is None  # held
+    first.close()
+    second = dr.acquire_lock(lock)  # released with its holder
+    assert second is not None
+    second.close()
 
 
 def test_runs_discover_headless_and_releases_the_lock(tmp_path, monkeypatch):
@@ -81,20 +78,26 @@ def test_runs_discover_headless_and_releases_the_lock(tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     fake = bindir / "claude"
-    fake.write_text('#!/bin/sh\necho "args: $*"\necho "child: $QUOIN_DISCOVERY_REFRESH_CHILD"\n')
+    fake.write_text('#!/bin/sh\necho "args: $*"\necho "child: $QUOIN_DISCOVERY_REFRESH_CHILD $QUOIN_HEADLESS_CHILD"\n')
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     assert dr.main(["--project-root", str(root)]) == 0
     memory = root / ".workflow_artifacts" / "memory"
     log = (memory / dr.LOG_NAME).read_text()
-    assert "args: -p /q:discover --allowedTools" in log and "child: 1" in log and "exit 0" in log
-    assert not (memory / dr.LOCK_NAME).exists()
+    assert "args: -p /q:discover [no-redispatch] [autonomous] --allowedTools" in log
+    assert "Write(.workflow_artifacts/**)" in log and " Bash " not in log and "--disallowedTools WebFetch" in log
+    assert "child: 1 1" in log and "exit 0" in log
+    assert "ran (exit 0)" in (memory / dr.LAST_NAME).read_text()
+    held = dr.acquire_lock(memory / dr.LOCK_NAME)
+    assert held is not None  # released after the run
+    held.close()
 
 
 def test_held_lock_skips_without_running(tmp_path, monkeypatch, capsys):
     root = _project(tmp_path, age_days=10)
     monkeypatch.setattr(dr.shutil, "which", lambda _: "/usr/bin/claude")
-    dr.acquire_lock(root / ".workflow_artifacts" / "memory" / dr.LOCK_NAME)
+    held = dr.acquire_lock(root / ".workflow_artifacts" / "memory" / dr.LOCK_NAME)
     monkeypatch.setattr(dr, "run_refresh", lambda *a: pytest.fail("ran while locked"))
     assert dr.main(["--project-root", str(root)]) == 0
     assert "another refresh is running" in capsys.readouterr().out
+    held.close()

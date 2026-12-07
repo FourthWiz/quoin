@@ -320,6 +320,19 @@ def test_session_start_starts_the_discovery_refresh(repo, monkeypatch):
     assert argv[argv.index("--project-root") + 1] == str(repo)
 
 
+def test_refresh_session_leaves_no_record(repo, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tr, "_spawn", calls.append)
+    monkeypatch.setenv("QUOIN_DISCOVERY_REFRESH_CHILD", "1")
+    (_art(repo) / "memory").mkdir()
+    _git(repo, "checkout", "-q", "-b", "feat/user-task")
+    base = {"session_id": "rc", "cwd": str(repo)}
+    _hook("session-start", {**base, "source": "startup"})
+    _hook("post-tool-use", {**base, "tool_name": "Write", "tool_input": {"file_path": str(repo / "a")}})
+    _hook("stop", {**base, "last_assistant_message": "done"})
+    assert calls == [] and _files(repo) == []
+
+
 def test_decision_is_journaled_with_its_reason(repo):
     _git(repo, "checkout", "-q", "-b", "feat/pick")
     tr.open_record(str(repo), "d1", str(repo / "a.py"))
