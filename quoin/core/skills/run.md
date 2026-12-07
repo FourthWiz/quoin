@@ -31,6 +31,17 @@ task); markers change no behaviour and are never committed.
    the project root. A resume returns to the same worktree; the run
    releases its claim at the end and leaves the worktree and branch for
    workspace teardown. Without the helper the run works in place.
+   Setup also settles the inbox (`harvest.py inbox`, skipped under the
+   benchmark profiles): lessons still waiting there move to today's daily
+   insights file or are rejected as duplicates, and while instruction
+   candidates wait the run reports their number once a day. An autonomous
+   run that finds more than `QUOIN_INBOX_AUTO_THRESHOLD` (10) waiting
+   settles them first (Claude adapter: `skills/run/inbox.md`): duplicates
+   are rejected mechanically, candidates that are long or name git, PRs,
+   releases, secrets, permissions or the explicit commands stay for a
+   person, the rest are accepted only when purely additive to an existing
+   file and weakening no rule, stale ones are rejected, and the report
+   lists every accepted file and text.
 2a. Scope triage, inline (no helper, no extra model call): from the
    request (a referenced issue's title and body fetched first) plus at
    most one quick look at the code, put the task

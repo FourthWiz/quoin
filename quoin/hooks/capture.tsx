@@ -238,7 +238,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'q-task', description: 'Record this session as a quoin task: /q-task <name>' })
     await $.command.register({ name: 'q-skip', description: 'Turn off the quoin task record for this session' })
     await $.command.register({ name: 'q-done', description: 'Close this session\'s quoin task without a PR' })
-    await $.command.register({ name: 'q-inbox', description: 'Review harvested lessons and instruction edits' })
+    await $.command.register({ name: 'q-inbox', description: 'Review harvested instruction edits' })
     $.clock.after(0, () => {
       void deferredHarvest($).catch(() => undefined)
     })

@@ -720,6 +720,17 @@ def _start_daily_pass(art: Path, cwd: str, session: str, transcript: str | None)
         ])
 
 
+def _inbox_reminder(cwd: str) -> str | None:
+    """Settle the inbox's old lessons and return the once-a-day reminder, if due."""
+    try:
+        import harvest
+
+        remind = harvest.inbox_status(cwd).get("remind")
+    except Exception:  # noqa: BLE001 - the reminder must never break session start
+        return None
+    return f"[quoin-S-6] {remind}." if remind else None
+
+
 def mark_mod(session: str) -> None:
     marker = _mod_marker(session)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -775,13 +786,18 @@ def user_prompts(transcript: str | None) -> list[str]:
 # --- settings hooks --------------------------------------------------------
 
 
-def _hook_output(event: str, *, title: str | None = None, context: str | None = None) -> str:
+def _hook_output(event: str, *, title: str | None = None, context: str | None = None,
+                 notice: str | None = None) -> str:
     out: dict = {"hookEventName": event}
     if title:
         out["sessionTitle"] = title
     if context:
         out["additionalContext"] = context
-    return json.dumps({"hookSpecificOutput": out})
+    payload: dict = {"hookSpecificOutput": out}
+    if notice:
+        # additionalContext reaches only the model; systemMessage is shown to the person.
+        payload["systemMessage"] = notice
+    return json.dumps(payload)
 
 
 def _pointer(task: dict, cwd: str) -> str:
@@ -856,6 +872,7 @@ def hook(event: str, data: dict) -> str:
             refresh = Path(__file__).resolve().parent / "discovery_refresh.py"
             _spawn([sys.executable, str(refresh), "--project-root", str(art.parent)])
         _start_daily_pass(art, cwd, session, data.get("transcript_path"))
+        reminder = _inbox_reminder(cwd)
         state = load_state(art, session)
         task = None
         if state and state.get("kind") == "task":
@@ -864,8 +881,9 @@ def hook(event: str, data: dict) -> str:
             branch = task_branch(repo_of(cwd))
             task = task_for_branch(cwd, branch) if branch else None
         if task is None:
-            return ""
-        return _hook_output("SessionStart", title=task["name"], context=_pointer(task, cwd))
+            return _hook_output("SessionStart", context=reminder, notice=reminder) if reminder else ""
+        context = _pointer(task, cwd) + (f" {reminder}" if reminder else "")
+        return _hook_output("SessionStart", title=task["name"], context=context, notice=reminder)
     return ""
 
 
